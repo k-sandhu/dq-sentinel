@@ -215,9 +215,8 @@ Open issues track the hardening path: DSN encryption at rest (#24), distributed 
 scale (#25), OIDC + granular RBAC (#26), learning from triage to auto-suppress expected
 exceptions (#31), and lineage-aware RCA (#32) — plus the larger lanes (quality gates,
 checks-as-code, reconciliation, BI lineage, PII classification). See the
-[issue tracker](https://github.com/k-sandhu/dq-sentinel/issues), the
-[roadmap issue](https://github.com/k-sandhu/dq-sentinel/issues/254), and the
-[project board](https://github.com/users/k-sandhu/projects/4).
+[issue tracker](https://github.com/k-sandhu/dq-sentinel/issues) and the
+[roadmap issue](https://github.com/k-sandhu/dq-sentinel/issues/254).
 
 ## License
 
