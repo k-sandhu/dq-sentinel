@@ -8,6 +8,7 @@ import { canEdit, useAuth } from "../../auth";
 import ChecksTable, { invalidateCheckCaches } from "../../components/ChecksTable";
 import { CheckViewSwitch, useCheckView } from "../../components/CheckViews";
 import CheckParamsForm, { validateParams } from "../../components/CheckParamsForm";
+import ScheduleField, { scheduleError } from "../../components/ScheduleField";
 import { EmptyState, ErrorBox, Icon, Modal, Spinner } from "../../components/ui";
 
 function NewCheckModal({ datasetId, onClose }: { datasetId: number; onClose: () => void }) {
@@ -25,6 +26,10 @@ function NewCheckModal({ datasetId, onClose }: { datasetId: number; onClose: () 
   const [column, setColumn] = useState("");
   const [severity, setSeverity] = useState("error");
   const [params, setParams] = useState<Record<string, unknown>>({});
+  // Chosen up front so the effective cadence is a decision, not a discovery (#211).
+  const [scheduleKind, setScheduleKind] = useState("interval");
+  const [scheduleExpr, setScheduleExpr] = useState("1440");
+  const scheduleInvalid = scheduleError(scheduleKind, scheduleExpr) !== null;
   // The type hint sits inside the <label>, so an implicit association folds the
   // *selected type's description* into the select's accessible name — a name
   // that then changes on every selection ("Check type Column must never be
@@ -36,7 +41,9 @@ function NewCheckModal({ datasetId, onClose }: { datasetId: number; onClose: () 
   const selected = types?.find((t) => t.key === checkType);
   const paramErrors = validateParams(selected?.params ?? [], params);
   const hasParamErrors = Object.keys(paramErrors).length > 0;
-  const dirty = checkType !== "not_null" || column !== "" || severity !== "error" || Object.keys(params).length > 0;
+  const dirty =
+    checkType !== "not_null" || column !== "" || severity !== "error" || Object.keys(params).length > 0 ||
+    scheduleKind !== "interval" || scheduleExpr !== "1440";
 
   const create = useMutation({
     mutationFn: () =>
@@ -47,6 +54,8 @@ function NewCheckModal({ datasetId, onClose }: { datasetId: number; onClose: () 
         severity,
         params,
         status: "active",
+        schedule_kind: scheduleKind,
+        schedule_expr: scheduleExpr.trim(),
       }),
     onSuccess: () => {
       // Created active: the dataset header's "N active checks" and the datasets
@@ -67,7 +76,7 @@ function NewCheckModal({ datasetId, onClose }: { datasetId: number; onClose: () 
           <button
             className="primary"
             onClick={() => create.mutate()}
-            disabled={create.isPending || (selected?.needs_column && !column) || hasParamErrors}
+            disabled={create.isPending || (selected?.needs_column && !column) || hasParamErrors || scheduleInvalid}
           >
             Create & activate
           </button>
@@ -109,6 +118,12 @@ function NewCheckModal({ datasetId, onClose }: { datasetId: number; onClose: () 
           <option value="error">error</option>
         </select>
       </label>
+      <ScheduleField
+        kind={scheduleKind}
+        expr={scheduleExpr}
+        onKindChange={setScheduleKind}
+        onExprChange={setScheduleExpr}
+      />
       <div className="field-group-label">Parameters</div>
       <CheckParamsForm specs={selected?.params} params={params} onChange={setParams} errors={paramErrors} />
     </Modal>
