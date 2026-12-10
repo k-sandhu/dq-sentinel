@@ -153,6 +153,12 @@ function EditCheckModal({ check, onClose }: { check: Check; onClose: () => void 
 // checks table ~15 screens down).
 const PROPOSALS_COLLAPSE_THRESHOLD = 5;
 
+/** Wall-clock minute. Rows take it as a prop so the memo below still refreshes
+ *  their relative "x ago" text: TanStack structural sharing hands a no-op
+ *  refetch the SAME check objects, so memoizing on `c` alone froze that text at
+ *  first paint. A minute is timeAgo's finest non-"just now" step. */
+const currentMinute = () => Math.floor(Date.now() / 60_000);
+
 /**
  * One results row. Memoized because the table re-renders on every piece of
  * local UI state (run spinner, edit / history modal, bulk notices) and every
@@ -178,6 +184,8 @@ const CheckRow = memo(function CheckRow({
   showDataset: boolean;
   editable: boolean;
   running: boolean;
+  /** Not read; only here so the memo re-renders when `timeAgo` can change. */
+  minute: number;
   onOpen: (id: number) => void;
   onRun: (id: number) => void;
   onEdit: (c: Check) => void;
@@ -355,6 +363,7 @@ export default function ChecksTable({
     return labels.map((label, i) => (i === 0 || label !== labels[i - 1] ? label : null));
   }, [rest, showDataset]);
 
+  const minute = currentMinute();
   // Stable row callbacks so the memoized CheckRow can skip re-rendering.
   const runCheck = runNow.mutate;
   const setCheckStatus = setStatus.mutate;
@@ -632,6 +641,7 @@ export default function ChecksTable({
                     showDataset={showDataset}
                     editable={editable}
                     running={runningId === c.id}
+                    minute={minute}
                     onOpen={openCheck}
                     onRun={runCheck}
                     onEdit={setEditing}
