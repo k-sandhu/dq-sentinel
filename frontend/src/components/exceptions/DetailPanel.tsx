@@ -66,9 +66,11 @@ export default function DetailPanel({
   }, [exc.id]);
 
   // No single-check GET endpoint exists; fetch the dataset's checks (cached and
-  // shared with the Checks tab) and pick this one for params/rationale context.
+  // shared with the Checks tab and run detail: same endpoint, so the SAME key —
+  // byDatasetId used to fetch this list a second time) and pick this one for
+  // params/rationale context.
   const { data: checks } = useQuery({
-    queryKey: qk.checks.byDatasetId(exc.dataset_id),
+    queryKey: qk.checks.byDatasetObj(exc.dataset_id),
     queryFn: () => api.get<Check[]>(`/checks?dataset_id=${exc.dataset_id}`),
   });
   const check = checks?.find((c) => c.id === exc.check_id);
