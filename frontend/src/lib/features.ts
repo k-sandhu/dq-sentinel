@@ -79,9 +79,9 @@ export const FEATURE_SECTIONS: FeatureSection[] = [
     blurb: "A pluggable check registry, generated heuristically or by an LLM.",
     items: [
       {
-        title: "14 built-in check types",
+        title: "17 built-in check types",
         description:
-          "not_null, unique, accepted_values, range, string_length, regex_match, freshness, row_count_min, row_count_anomaly, custom_sql, ml_outlier, distribution_drift, schema_change and schema_contract.",
+          "not_null, unique, composite_unique, accepted_values, range, string_length, regex_match, freshness, row_count_min, row_count_anomaly, aggregate_rule, referential_integrity, custom_sql, ml_outlier, distribution_drift, schema_change and schema_contract.",
         to: "/checks",
       },
       {

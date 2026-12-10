@@ -16,6 +16,9 @@ export const CHECK_TYPE_LABELS: Record<string, string> = {
   distribution_drift: "Distribution drift",
   schema_change: "Schema change",
   schema_contract: "Schema contract",
+  composite_unique: "Composite unique",
+  referential_integrity: "Referential integrity",
+  aggregate_rule: "Aggregate rule",
 };
 
 export function checkTypeLabel(key: string): string {

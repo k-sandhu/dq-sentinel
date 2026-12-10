@@ -351,7 +351,15 @@ export interface CheckTypeInfo {
   label: string;
   description: string;
   needs_column: boolean;
-  params: { name: string; type: string; required: boolean; default: unknown; description: string }[];
+  params: {
+    name: string;
+    type: string;
+    required: boolean;
+    default: unknown;
+    description: string;
+    // Closed choice set (e.g. aggregate_rule `agg`); the params form renders a select.
+    options?: unknown[];
+  }[];
 }
 
 export interface GenerateResult {

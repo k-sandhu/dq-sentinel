@@ -1699,3 +1699,224 @@ def test_validate_drift_ks_alpha():
     assert spec["ks_alpha"]["default"] == 0.001
     assert "significance level" in spec["ks_alpha"]["description"]
     assert "method=psi only" in spec["threshold"]["description"]
+
+
+# ---------------------------------------------------------------- relational checks (W6, #336)
+# orders: (order_id, line_no) should be unique; customer_id -> customers.id;
+# (customer_id, region) -> customers(id, region). Planted: one (2, 1) duplicate,
+# two (4, NULL) keys, orphan customers 99 and 98, an orphan pair (1, 'XX'), a NULL FK
+# and an all-NULL `discount` column.
+_REL_CUSTOMERS = [(1, "EU"), (2, "EU"), (3, "US"), (1, "US")]
+_REL_ORDERS = [
+    (1, 1, 1, "EU", 10.0, None),
+    (1, 2, 2, "EU", 20.0, None),
+    (2, 1, 3, "US", 30.0, None),
+    (2, 1, 3, "US", 5.0, None),
+    (3, 1, 99, "EU", 7.0, None),
+    (3, 2, 98, "US", None, None),
+    (4, None, None, "EU", 1.0, None),
+    (4, None, 1, "XX", 2.0, None),
+]
+
+
+def _build_relational(kind: str, tmp_dir: Path) -> str:
+    ddl = [
+        "CREATE TABLE customers (id INTEGER, region VARCHAR)",
+        "CREATE TABLE orders (order_id INTEGER, line_no INTEGER, customer_id INTEGER, "
+        "region VARCHAR, amount DOUBLE, discount DOUBLE)",
+    ]
+    if kind == "sqlite":
+        path = tmp_dir / "rel.sqlite"
+        con = sqlite3.connect(path)
+    else:
+        import duckdb
+
+        path = tmp_dir / "rel.duckdb"
+        con = duckdb.connect(str(path))
+    try:
+        for stmt in ddl:
+            con.execute(stmt)
+        con.executemany("INSERT INTO customers VALUES (?, ?)", _REL_CUSTOMERS)
+        con.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?)", _REL_ORDERS)
+        con.commit()
+    finally:
+        con.close()  # writer fully closed before the read-only connector opens it
+    return f"{kind}:///{path.as_posix()}"
+
+
+@pytest.fixture(scope="module", params=["sqlite", "duckdb"])
+def rel_ctx(request):
+    if request.param == "duckdb":
+        pytest.importorskip("duckdb")
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"dqsentinel-rel-{request.param}-"))
+    connector = Connector(_build_relational(request.param, tmp_dir))
+
+    def make(params=None, column=None, table="orders"):
+        return CheckContext(
+            connector=connector, table=table, schema=None, column=column, params=params or {}
+        )
+
+    yield make
+    connector.engine.dispose()
+
+
+def test_composite_unique_flags_duplicate_key_and_skips_null_keys(rel_ctx):
+    r = run_check_type(rel_ctx({"columns": ["order_id", "line_no"]}), "composite_unique")
+    assert r.violation_count == 1  # (2, 1) twice -> one surplus row; (4, NULL) skipped
+    assert r.metrics["duplicate_groups"] == 1
+    assert r.metrics["duplicated_rows"] == 2
+    assert r.metrics["null_key_rows"] == 2
+    assert r.rows_evaluated == len(_REL_ORDERS)
+    assert sorted(row["amount"] for row in r.sample_rows) == [5.0, 30.0]
+    assert all("order_id=2, line_no=1" in reason for reason in r.reasons)
+
+
+def test_composite_unique_nulls_compare_equal_when_not_ignored(rel_ctx):
+    r = run_check_type(
+        rel_ctx({"columns": ["order_id", "line_no"], "ignore_nulls": False}), "composite_unique"
+    )
+    assert r.violation_count == 2  # (2, 1) and (4, NULL) groups, one surplus each
+    assert r.metrics["duplicate_groups"] == 2
+    # NULL-safe join back: the (4, NULL) rows are sampled too.
+    assert len(r.sample_rows) == 4
+    assert sum(1 for row in r.sample_rows if row["line_no"] is None) == 2
+
+
+def test_composite_unique_passes_on_a_unique_key(rel_ctx):
+    # Case-insensitive column resolution; amount breaks every tie.
+    r = run_check_type(
+        rel_ctx({"columns": ["ORDER_ID", "line_no", "amount"], "ignore_nulls": False}),
+        "composite_unique",
+    )
+    assert r.violation_count == 0
+    assert r.sample_rows == []
+
+
+def test_composite_unique_rejects_unknown_or_hostile_columns(rel_ctx):
+    with pytest.raises(ValueError, match="not found"):
+        run_check_type(
+            rel_ctx({"columns": ["order_id", 'line_no" ; DROP TABLE orders --']}), "composite_unique"
+        )
+
+
+def test_referential_integrity_single_column_orphans(rel_ctx):
+    r = run_check_type(
+        rel_ctx({"ref_table": "customers", "ref_column": "id"}, column="customer_id"),
+        "referential_integrity",
+    )
+    assert r.violation_count == 2  # 99 and 98; the NULL FK is not an orphan
+    assert r.metrics["orphan_rows"] == 2
+    assert r.metrics["null_key_rows"] == 1
+    assert r.rows_evaluated == len(_REL_ORDERS)
+    assert sorted(row["customer_id"] for row in r.sample_rows) == [98, 99]
+    assert all("has no match in customers(id)" in reason for reason in r.reasons)
+
+
+def test_referential_integrity_composite_key(rel_ctx):
+    r = run_check_type(
+        rel_ctx({"columns": ["customer_id", "region"], "ref_table": "customers",
+                 "ref_columns": ["id", "region"]}),
+        "referential_integrity",
+    )
+    # (99, EU), (98, US) and (1, XX); (NULL, EU) is MATCH SIMPLE-skipped.
+    assert r.violation_count == 3
+    assert r.metrics["null_key_rows"] == 1
+    assert {(row["customer_id"], row["region"]) for row in r.sample_rows} == {
+        (99, "EU"), (98, "US"), (1, "XX")
+    }
+
+
+def test_referential_integrity_passes_when_every_key_exists(rel_ctx):
+    # customers.id -> orders.customer_id: every customer has an order.
+    r = run_check_type(
+        rel_ctx({"ref_table": "orders", "ref_column": "customer_id"}, column="id", table="customers"),
+        "referential_integrity",
+    )
+    assert r.violation_count == 0
+    assert r.sample_rows == []
+    assert r.rows_evaluated == len(_REL_CUSTOMERS)
+
+
+def test_referential_integrity_requires_parent_on_the_same_connection(rel_ctx):
+    with pytest.raises(ValueError, match="not found on this connection"):
+        run_check_type(
+            rel_ctx({"ref_table": "customers; DROP TABLE orders", "ref_column": "id"}, column="customer_id"),
+            "referential_integrity",
+        )
+    with pytest.raises(ValueError, match="not found"):
+        run_check_type(
+            rel_ctx({"ref_table": "customers", "ref_column": "nope"}, column="customer_id"),
+            "referential_integrity",
+        )
+
+
+@pytest.mark.parametrize(
+    ("params", "value", "violations"),
+    [
+        ({"agg": "sum", "column": "amount", "min": 0, "max": 100}, 75.0, 0),
+        ({"agg": "sum", "column": "amount", "max": 50}, 75.0, 1),
+        ({"agg": "avg", "column": "amount", "min": 10, "max": 11}, 75.0 / 7, 0),
+        ({"agg": "min", "column": "amount", "min": 2}, 1.0, 1),
+        ({"agg": "max", "column": "amount", "max": 30}, 30.0, 0),  # bounds are inclusive
+        ({"agg": "count", "min": 10}, 8, 1),  # COUNT(*) counts rows
+        ({"agg": "count", "column": "amount", "min": 7, "max": 7}, 7, 0),  # NULLs not counted
+        ({"agg": "count_distinct", "column": "customer_id", "max": 5}, 5, 0),
+        ({"agg": "count", "column": "discount", "max": 0}, 0, 0),  # all-NULL column counts 0
+    ],
+)
+def test_aggregate_rule_bounds(rel_ctx, params, value, violations):
+    r = run_check_type(rel_ctx(params), "aggregate_rule")
+    assert r.violation_count == violations
+    assert r.metrics["value"] == pytest.approx(value)
+    assert r.metrics["row_count"] == len(_REL_ORDERS)
+    assert r.sample_rows == []  # table-level: no exception rows
+
+
+def test_aggregate_rule_null_aggregate_fails_explicitly(rel_ctx):
+    r = run_check_type(rel_ctx({"agg": "sum", "column": "discount", "min": 0}), "aggregate_rule")
+    assert r.violation_count == 1
+    assert r.metrics["value"] is None
+    assert "is NULL" in r.detail
+
+
+def test_aggregate_rule_uses_check_column_and_rejects_text(rel_ctx):
+    r = run_check_type(rel_ctx({"agg": "max", "max": 100}, column="amount"), "aggregate_rule")
+    assert r.metrics["value"] == 30.0 and r.violation_count == 0
+    with pytest.raises(ValueError, match="non-numeric"):
+        run_check_type(rel_ctx({"agg": "max", "column": "region", "max": 1}), "aggregate_rule")
+
+
+def test_validate_relational_check_types():
+    p = validate_check("composite_unique", None, {"columns": "a, b"})
+    assert p == {"columns": ["a", "b"], "ignore_nulls": True}
+    with pytest.raises(ValueError, match="at least two"):
+        validate_check("composite_unique", None, {"columns": ["a"]})
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_check("composite_unique", None, {"columns": ["a", "A"]})
+
+    assert validate_check(
+        "referential_integrity", "customer_id", {"ref_table": " customers ", "ref_column": "id"}
+    )["ref_table"] == "customers"
+    with pytest.raises(ValueError, match="ref_column"):
+        validate_check("referential_integrity", "customer_id", {"ref_table": "customers"})
+    with pytest.raises(ValueError, match="a column or"):
+        validate_check("referential_integrity", None, {"ref_table": "customers", "ref_column": "id"})
+    with pytest.raises(ValueError, match="length mismatch"):
+        validate_check(
+            "referential_integrity", None,
+            {"ref_table": "c", "columns": ["a", "b"], "ref_columns": ["id"]},
+        )
+
+    assert validate_check("aggregate_rule", None, {"agg": "COUNT", "min": 1})["agg"] == "count"
+    # The params form renders `agg` as a select from the advertised options.
+    spec = {p["name"]: p for p in CHECK_TYPES["aggregate_rule"].params}
+    assert spec["agg"]["options"] == ["sum", "avg", "min", "max", "count", "count_distinct"]
+    for bad, msg in [
+        ({"agg": "median", "column": "x", "min": 1}, "must be one of"),
+        ({"agg": "sum", "min": 1}, "needs a column"),
+        ({"agg": "sum", "column": "x"}, "min' and/or 'max"),
+        ({"agg": "sum", "column": "x", "min": 5, "max": 1}, "must not exceed"),
+        ({"agg": "sum", "column": "x", "min": "lots"}, "must be a number"),
+    ]:
+        with pytest.raises(ValueError, match=msg):
+            validate_check("aggregate_rule", None, bad)
