@@ -452,7 +452,8 @@ class ExceptionRecord(Base):
         # Covering index for "open exceptions per dataset" GROUP BYs (datasets list,
         # dashboard worst datasets, console movers) and grant-scoped status counts.
         Index("ix_exc_status_dataset", "status", "dataset_id"),
-        # Console "new in the last 24h" counts + movers scan by first_seen_at.
+        # Console "new in the last 24h" counts + movers, and the #248 ops noise-funnel
+        # window, range-scan by first_seen_at.
         Index("ix_exc_first_seen", "first_seen_at"),
         # Console "resolved in the last 24h": status='resolved' AND marked_at >= ?.
         Index("ix_exc_status_marked", "status", "marked_at"),

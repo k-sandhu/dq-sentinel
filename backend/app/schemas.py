@@ -1759,3 +1759,87 @@ class CatalogEntryOut(BaseModel):
     owner: str = ""
     importance: str = "medium"
     tables: list[CatalogTablePreview] = []
+
+
+# --- operations analytics (#248) ---
+class OpsTimingOut(BaseModel):
+    """MTTA / MTTR. ``count`` = incidents opened in the window; ``measured`` = the
+    ones contributing (acknowledged for MTTA, resolved for MTTR). Mean/median are
+    ``None`` when ``measured == 0`` — never a fake 0s."""
+
+    count: int
+    measured: int
+    mean_seconds: float | None = None
+    median_seconds: float | None = None
+    definition: str
+
+
+class OpsActionRateOut(BaseModel):
+    total: int
+    actioned: int
+    rate: float | None = None  # 0..1; None when no incidents opened in the window
+    definition: str
+
+
+class OpsDowntimeDatasetOut(BaseModel):
+    dataset_id: int
+    name: str
+    minutes: float
+
+
+class OpsDowntimeOut(BaseModel):
+    total_minutes: float
+    top: list[OpsDowntimeDatasetOut] = []
+    definition: str
+
+
+class OpsFunnelOut(BaseModel):
+    created: int
+    triaged: int
+    suppressed: int
+    resolved: int
+    still_open: int
+    triaged_pct: float | None = None
+    suppressed_pct: float | None = None
+    resolved_pct: float | None = None
+    still_open_pct: float | None = None
+    definition: str
+
+
+class OpsHygieneItemOut(BaseModel):
+    check_id: int
+    check_name: str
+    dataset_id: int
+    dataset_name: str
+    value: float
+
+
+class OpsHygieneOut(BaseModel):
+    never_failed: list[OpsHygieneItemOut] = []
+    untriaged: list[OpsHygieneItemOut] = []
+    noisy: list[OpsHygieneItemOut] = []
+    definitions: dict[str, str] = {}
+
+
+class OpsDailyPointOut(BaseModel):
+    day: date
+    incidents_opened: int
+    incidents_resolved: int
+    exceptions_created: int
+    downtime_minutes: float
+
+
+class OpsSummaryOut(BaseModel):
+    days: int
+    window_start: datetime  # naive UTC
+    window_end: datetime  # naive UTC
+    window_label: str  # e.g. "last 30d (UTC)"
+    domain: str | None = None
+    team: str | None = None
+    mtta: OpsTimingOut
+    mttr: OpsTimingOut
+    action_rate: OpsActionRateOut
+    downtime: OpsDowntimeOut
+    funnel: OpsFunnelOut
+    hygiene: OpsHygieneOut
+    daily: list[OpsDailyPointOut] = []

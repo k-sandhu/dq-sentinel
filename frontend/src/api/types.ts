@@ -1436,3 +1436,78 @@ export interface ApiToken {
   expires_at: string; revoked_at: string | null;
 }
 export interface ApiTokenCreated extends ApiToken { token: string }
+
+// ---- operations analytics (#248) — mirrors schemas.Ops*Out ----
+/** MTTA/MTTR. `count` = incidents opened in the window; `measured` = those that
+ *  contribute (acknowledged for MTTA, resolved for MTTR). null mean/median means
+ *  nothing to measure — render "—", never 0. */
+export interface OpsTiming {
+  count: number;
+  measured: number;
+  mean_seconds: number | null;
+  median_seconds: number | null;
+  definition: string;
+}
+export interface OpsActionRate {
+  total: number;
+  actioned: number;
+  rate: number | null;
+  definition: string;
+}
+export interface OpsDowntimeDataset {
+  dataset_id: number;
+  name: string;
+  minutes: number;
+}
+export interface OpsDowntime {
+  total_minutes: number;
+  top: OpsDowntimeDataset[];
+  definition: string;
+}
+export interface OpsFunnel {
+  created: number;
+  triaged: number;
+  suppressed: number;
+  resolved: number;
+  still_open: number;
+  triaged_pct: number | null;
+  suppressed_pct: number | null;
+  resolved_pct: number | null;
+  still_open_pct: number | null;
+  definition: string;
+}
+export interface OpsHygieneItem {
+  check_id: number;
+  check_name: string;
+  dataset_id: number;
+  dataset_name: string;
+  value: number;
+}
+export interface OpsHygiene {
+  never_failed: OpsHygieneItem[];
+  untriaged: OpsHygieneItem[];
+  noisy: OpsHygieneItem[];
+  definitions: Record<string, string>;
+}
+export interface OpsDailyPoint {
+  day: string;
+  incidents_opened: number;
+  incidents_resolved: number;
+  exceptions_created: number;
+  downtime_minutes: number;
+}
+export interface OpsSummary {
+  days: number;
+  window_start: string;
+  window_end: string;
+  window_label: string;
+  domain: string | null;
+  team: string | null;
+  mtta: OpsTiming;
+  mttr: OpsTiming;
+  action_rate: OpsActionRate;
+  downtime: OpsDowntime;
+  funnel: OpsFunnel;
+  hygiene: OpsHygiene;
+  daily: OpsDailyPoint[];
+}

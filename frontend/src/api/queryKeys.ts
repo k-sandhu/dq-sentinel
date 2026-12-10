@@ -346,6 +346,11 @@ export const qk = {
     all: ["sla"] as const,
     detail: (id: Id) => ["sla", id] as const,
   },
+  ops: {
+    all: ["ops"] as const,
+    summary: (params: { days: number; domain: string; team: string }) =>
+      ["ops", "summary", params] as const,
+  },
   status: {
     all: ["status"] as const,
     get: () => ["status"] as const,
