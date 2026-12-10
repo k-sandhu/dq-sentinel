@@ -198,6 +198,11 @@ class TableKnowledge(Base):
     # Tables this one is loaded from (#32): RCA lineage context for physical tables.
     upstream_tables: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     notes: Mapped[str] = mapped_column(Text, default="")
+    # Noise controls (#61): recurring windows during which the dataset is known to
+    # be mid-load. Entries {"days": [0..6], "start": "HH:MM", "end": "HH:MM",
+    # "tz": IANA}; days are Python weekdays (0=Monday) of the day the window
+    # STARTS. Checks still run and results persist — only notifications are held.
+    maintenance_windows: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -501,6 +506,11 @@ class ExceptionRecord(Base):
     # reconcile UPDATEs and raise StaleDataError mid-run; only the triage path
     # checks it, under SELECT ... FOR UPDATE.
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+
+    # Noise controls (#61): a `muted` record with a snooze lapses back to `open`
+    # once this passes. Expiry is evaluated at read/reconcile time
+    # (core/snooze.py) so it needs no worker sweep. NULL = mute without expiry.
+    snoozed_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     run: Mapped[CheckRun] = relationship(
         back_populates="exceptions", foreign_keys=[run_id]

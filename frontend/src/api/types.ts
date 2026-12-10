@@ -265,9 +265,19 @@ export interface Knowledge {
   /** Tables this one is loaded from (#32); the RCA agent investigates them. */
   upstream_tables: string[];
   notes: string;
+  /** Noise controls (#61): recurring load windows; notifications held inside them. */
+  maintenance_windows: MaintenanceWindow[];
   updated_at?: string | null;
   // Read-only here: send it only to change it (omitted = server keeps its copy).
   pii_suggestions?: PiiSuggestion[];
+}
+
+/** Mirrors schemas.MaintenanceWindow (#61). days = weekdays the window STARTS (0=Monday). */
+export interface MaintenanceWindow {
+  days: number[];
+  start: string; // HH:MM
+  end: string; // HH:MM; end < start wraps past midnight
+  tz: string; // IANA name, default "UTC"
 }
 
 export interface Check {
@@ -288,6 +298,8 @@ export interface Check {
   last_run_at: string | null;
   last_status: string | null;
   created_at: string;
+  /** Noise controls (#61): outcome flipped >= 3 times in the last 10 runs. */
+  flaky: boolean;
 }
 
 // ---- check versioning + rollback (#185) ----
@@ -542,6 +554,8 @@ export interface ExceptionRecord {
   assigned_to: string | null;
   /** Only on POST /exceptions/triage responses (#212): status right before that request. */
   previous_status?: ExceptionStatus | null;
+  /** Noise controls (#61): muted until this UTC time, then lapses back to open. */
+  snoozed_until: string | null;
 }
 
 export interface ExceptionEvent {

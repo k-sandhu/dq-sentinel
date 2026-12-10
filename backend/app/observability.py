@@ -74,6 +74,13 @@ NOTIFICATIONS_SENT = Counter(
     "Notification deliveries by channel and outcome (issue #27)",
     ["channel", "outcome"],  # channel: slack|email ; outcome: success|failure
 )
+# Noise controls (#61): incident notifications held because the dataset was in a
+# declared maintenance window. Countable so suppression never goes silent.
+NOTIFICATIONS_SUPPRESSED = Counter(
+    "dq_notifications_suppressed_total",
+    "Incident notifications held by a noise control (issue #61)",
+    ["reason"],  # reason: maintenance_window
+)
 # SLA tracking (#102). Labelled by SLA id — operator-defined and few, so the
 # cardinality stays bounded (unlike per-dataset/per-check labels we avoid).
 SLA_ATTAINMENT = Gauge(

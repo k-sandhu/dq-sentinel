@@ -27,6 +27,8 @@ interface TriagePayload {
   note?: string;
   assigned_to_id?: number | null;
   clear_assignee?: boolean;
+  /** With status "muted": snooze for this many hours, then lapse to open (#61). */
+  snooze_hours?: number;
 }
 
 interface ToastState {

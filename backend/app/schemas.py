@@ -461,6 +461,42 @@ class ScorecardSummaryOut(BaseModel):
 
 
 # ---- knowledge ----
+class MaintenanceWindow(BaseModel):
+    """Recurring load window (#61); see core/windows.py for semantics."""
+
+    days: list[int] = Field(min_length=1, max_length=7)
+    start: str
+    end: str
+    tz: str = "UTC"
+
+    @field_validator("days")
+    @classmethod
+    def _days(cls, v: list[int]) -> list[int]:
+        if any(d < 0 or d > 6 for d in v):
+            raise ValueError("days must be weekday numbers 0 (Monday) to 6 (Sunday)")
+        return sorted(set(v))
+
+    @field_validator("start", "end")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        from app.core.windows import parse_hhmm
+
+        try:
+            parse_hhmm(v)
+        except ValueError as exc:
+            raise ValueError(f"time must be HH:MM (00:00-23:59), got {v!r}") from exc
+        return v
+
+    @field_validator("tz")
+    @classmethod
+    def _tz(cls, v: str) -> str:
+        from app.core.windows import valid_tz
+
+        if not valid_tz(v):
+            raise ValueError(f"unknown IANA timezone {v!r}")
+        return v
+
+
 class PiiSuggestion(BaseModel):
     """A profile-time PII classification suggestion (#245). Evidence is counts and
     categories only — never a sampled value. Only ``pii_columns`` is enforced."""
@@ -493,6 +529,7 @@ class KnowledgeIn(BaseModel):
     # told to investigate them. Future target for OpenLineage ingestion.
     upstream_tables: list[str] = Field(default_factory=list, max_length=50)
     notes: str = ""
+    maintenance_windows: list[MaintenanceWindow] = Field(default_factory=list, max_length=50)
     # None = "leave the stored suggestions alone". A stale form must never wipe the
     # suggestions a fresh profile just computed (put_knowledge pops None).
     pii_suggestions: list[PiiSuggestion] | None = None
@@ -522,6 +559,11 @@ class KnowledgeOut(KnowledgeIn):
     @classmethod
     def _none_is_empty(cls, v: Any) -> Any:
         return v or []
+
+    @field_validator("maintenance_windows", mode="before")
+    @classmethod
+    def _null_windows(cls, v):
+        return v or []  # rows predating 0018 hold NULL
 
 
 # ---- checks ----
@@ -567,6 +609,9 @@ class CheckOut(ORMModel):
     last_run_at: datetime | None
     last_status: str | None
     created_at: datetime
+    # Noise controls (#61): outcome flipped >= 3 times in the last 10 runs
+    # (core/flakiness.py). Only computed by the checks list/get endpoints.
+    flaky: bool = False
 
 
 class CheckVersionOut(ORMModel):
@@ -882,6 +927,7 @@ class ExceptionOut(ORMModel):
     # BEFORE that request, read under the row lock. Lets the UI offer an Undo that
     # re-applies the true prior state (not a possibly stale client-side copy).
     previous_status: ExceptionStatus | None = None
+    snoozed_until: datetime | None = None  # muted until then, then lapses to open (#61)
 
 
 class TriageIn(BaseModel):
@@ -894,6 +940,9 @@ class TriageIn(BaseModel):
     # Optimistic concurrency (#156): id -> version the client last read. When
     # present, triage 409s if any listed row changed underneath the client.
     expected_versions: dict[int, int] | None = None
+    # Noise controls (#61): with status="muted", mute only for this many hours
+    # (cap 30 days) — the record lapses back to open afterwards.
+    snooze_hours: int | None = Field(default=None, ge=1, le=720)
 
 
 class ExceptionEventOut(ORMModel):

@@ -4,6 +4,7 @@ import { api } from "../../api/client";
 import { qk } from "../../api/queryKeys";
 import type { Knowledge } from "../../api/types";
 import { canEdit, useAuth } from "../../auth";
+import MaintenanceWindowsEditor from "../../components/MaintenanceWindowsEditor";
 import { ErrorBox, Spinner } from "../../components/ui";
 import { useUnsavedGuard } from "../../lib/useUnsavedGuard";
 import PiiSuggestions from "./PiiSuggestions";
@@ -22,6 +23,7 @@ const EMPTY: Knowledge = {
   pii_columns: [],
   upstream_tables: [],
   notes: "",
+  maintenance_windows: [],
 };
 
 const splitList = (text: string) => text.split(",").map((s) => s.trim()).filter(Boolean);
@@ -88,10 +90,12 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
   const targetInvalid =
     targetParsed.invalid || (targetParsed.value !== null && (targetParsed.value < 0 || targetParsed.value > 100));
   const windowInvalid = windowParsed.invalid || (windowParsed.value !== null && windowParsed.value <= 0);
+  const maintenanceInvalid = (form.maintenance_windows ?? []).some((w) => w.days.length === 0 || !w.start || !w.end);
 
   const save = useMutation({
     mutationFn: () => {
       if (targetInvalid || windowInvalid) throw new Error("Fix invalid SLO fields before saving.");
+      if (maintenanceInvalid) throw new Error("Each maintenance window needs at least one day and a start/end time.");
       return api.put<Knowledge>(`/datasets/${datasetId}/knowledge`, {
         ...form,
         freshness_sla_hours: form.freshness_sla_hours || null,
@@ -322,12 +326,17 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
               )}
             </label>
           </div>
+          <MaintenanceWindowsEditor
+            value={form.maintenance_windows ?? []}
+            onChange={(next) => set("maintenance_windows", next)}
+            disabled={!editable}
+          />
           <label className="field">
             Other notes
             <textarea value={form.notes} onChange={(e) => set("notes", e.target.value)} placeholder="Anything else an analyst (or the AI) should know" />
           </label>
           {editable && (
-            <button className="primary" onClick={() => save.mutate()} disabled={save.isPending || targetInvalid || windowInvalid}>
+            <button className="primary" onClick={() => save.mutate()} disabled={save.isPending || targetInvalid || windowInvalid || maintenanceInvalid}>
               {save.isPending ? "Saving…" : "Save knowledge"}
             </button>
           )}
@@ -347,6 +356,7 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
             <li><strong>Freshness SLA</strong> → sets thresholds on generated freshness checks (severity becomes <em>error</em>).</li>
             <li><strong>Importance</strong> → scales the severity of proposals.</li>
             <li><strong>PII columns</strong> → values are redacted from every LLM prompt and tool result.</li>
+            <li><strong>Maintenance windows</strong> → alerts are held during scheduled loads; runs still happen and are marked.</li>
             <li><strong>Context & notes</strong> → grounds the root-cause analyst when it investigates failures.</li>
             <li>Triage decisions (marking exceptions <em>expected</em> with notes) build up institutional memory alongside this page.</li>
           </ul>

@@ -14,7 +14,7 @@ import { ConfirmProvider } from "./confirm";
 import { checkView, orderCheckResults } from "./CheckViews";
 
 function check(id: number, overrides: Partial<Check> = {}): Check {
-  return { id, dataset_id: 3, dataset_name: "orders", name: `Check ${id}`, check_type: "not_null", column_name: "amount", params: {}, severity: "error", status: "active", origin: "heuristic", rationale: "Profile suggests required values", schedule_kind: "interval", schedule_expr: "1440", next_run_at: null, last_run_at: null, last_status: "pass", created_at: "2026-10-26T00:00:00Z", ...overrides };
+  return { id, dataset_id: 3, dataset_name: "orders", name: `Check ${id}`, check_type: "not_null", column_name: "amount", params: {}, severity: "error", status: "active", origin: "heuristic", rationale: "Profile suggests required values", schedule_kind: "interval", schedule_expr: "1440", next_run_at: null, last_run_at: null, last_status: "pass", created_at: "2026-10-26T00:00:00Z", flaky: false, ...overrides };
 }
 const checks = [check(1), check(2, { status: "proposed", name: "Proposed amount" }), check(3, { last_status: "fail", name: "Failing amount" }), check(4, { last_status: "warn", name: "Warning amount", status: "disabled" })];
 function Location() {
