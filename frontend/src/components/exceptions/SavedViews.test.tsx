@@ -15,7 +15,8 @@ vi.mock("../../api/client", async () => {
 
 function Harness({ initial }: { initial: string }) {
   const [params, setParams] = useState(initial);
-  return <><SavedViews currentParams={params} onApply={setParams} /><output data-testid="params">{params}</output></>;
+  return <><SavedViews currentParams={params} onApply={setParams} /><output data-testid="params">{params}</output>
+    <button type="button" onClick={() => setParams((p) => `${p}&severity=error`)}>tweak</button></>;
 }
 
 function mount(views: SavedView[], initial = "") {
@@ -64,5 +65,83 @@ describe("Personal saved view identity", () => {
   it("matches default presentation while ignoring paging and selected exception", () => {
     mount([{ name: "Default presentation", params: "status=open&sort=newest&group=none" }], "status=open&offset=50&sel=8");
     expect(screen.getByLabelText("Saved views")).toHaveValue("saved:Default presentation");
+  });
+});
+
+const stored = () => getPref<SavedView[]>(PREF_KEYS.views, []);
+
+describe("Saved view editor (#213)", () => {
+  it("saves through the inline editor (no window.prompt); Enter persists the trimmed name", async () => {
+    const promptSpy = vi.spyOn(window, "prompt");
+    mount([], "status=muted");
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    const input = screen.getByLabelText("View name");
+    expect(input).toHaveFocus();
+    expect(screen.getByText("Saved on this browser")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "  Muted queue  " } });
+    fireEvent.submit(input.closest("form")!);
+    await waitFor(() => expect(stored()).toEqual([{ name: "Muted queue", params: "status=muted" }]));
+    expect(promptSpy).not.toHaveBeenCalled();
+    // Whitespace-only names stay rejected.
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    fireEvent.change(screen.getByLabelText("View name"), { target: { value: "   " } });
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("requires confirmation to save-as-new under an existing name; cancel keeps the original", async () => {
+    mount([{ name: "Mine", params: "status=open" }], "status=resolved");
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    fireEvent.change(screen.getByLabelText("View name"), { target: { value: "Mine" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("Replace view 'Mine'?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(stored()).toEqual([{ name: "Mine", params: "status=open" }]);
+  });
+
+  it("renames a view keeping its params, and blocks a clashing name", async () => {
+    mount([{ name: "Old", params: "status=open" }, { name: "Other", params: "status=muted" }], "status=open");
+    fireEvent.click(screen.getByRole("button", { name: "Rename saved view Old" }));
+    const input = screen.getByLabelText("View name");
+    expect(input).toHaveValue("Old");
+    fireEvent.change(input, { target: { value: "Other" } });
+    expect(screen.getByRole("button", { name: "Rename" })).toBeDisabled();
+    expect(screen.getByText("A view named 'Other' already exists")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: " New name " } });
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    await waitFor(() => expect(stored()).toEqual([
+      { name: "New name", params: "status=open" },
+      { name: "Other", params: "status=muted" },
+    ]));
+    expect(screen.getByLabelText("Saved views")).toHaveValue("saved:New name");
+  });
+
+  it("'Update <name>' overwrites only the view you started from with the current filters", async () => {
+    mount([{ name: "A", params: "status=open" }, { name: "B", params: "status=muted" }], "");
+    fireEvent.change(screen.getByLabelText("Saved views"), { target: { value: "saved:A" } });
+    expect(screen.getByTestId("params")).toHaveTextContent("status=open");
+    // The analyst tweaks the filters away from A...
+    fireEvent.click(screen.getByRole("button", { name: "tweak" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    expect(screen.getByRole("button", { name: "Save as new" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Update 'A'" }));
+    await waitFor(() => expect(stored()).toEqual([
+      { name: "A", params: "status=open&severity=error" },
+      { name: "B", params: "status=muted" },
+    ]));
+    expect(screen.getByLabelText("Saved views")).toHaveValue("saved:A");
+  });
+
+  it("Esc closes the editor and returns focus to the trigger", () => {
+    mount([], "status=open");
+    const trigger = screen.getByRole("button", { name: "Save view" });
+    fireEvent.click(trigger);
+    const input = screen.getByLabelText("View name");
+    fireEvent.change(input, { target: { value: "draft" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByLabelText("View name")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(stored()).toEqual([]);
   });
 });

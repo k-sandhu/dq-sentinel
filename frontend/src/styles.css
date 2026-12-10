@@ -1456,6 +1456,9 @@ button.primary.cd-danger-btn:hover { background: var(--danger-deep); border-colo
 }
 .xw-toast button.xw-toast-dismiss { border-color: transparent; padding: 2px 6px; }
 .xw-toast button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+/* Saved-view editor footer: honest persistence note / inline rename clash. */
+.xw-view-hint { font-size: 12px; color: var(--text-light); }
+.xw-save-view-form input[aria-invalid="true"] ~ .xw-view-hint { color: var(--danger-deep); }
 .xw-help-table td { padding: 6px 10px; font-size: 13px; }
 .xw-help-table td:first-child { width: 110px; }
 
