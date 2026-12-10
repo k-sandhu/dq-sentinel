@@ -1349,3 +1349,24 @@ export interface ApiToken {
   expires_at: string; revoked_at: string | null;
 }
 export interface ApiTokenCreated extends ApiToken { token: string }
+
+// --- checks-as-code (#238; format: docs/checks-as-code-format.md) ---
+export interface BundleCheck {
+  name: string; type: string; column?: string | null; params?: Record<string, unknown>;
+  severity?: Severity; schedule_kind?: "interval" | "cron" | null; schedule_expr?: string | null;
+  status?: "proposed" | "active" | "disabled"; rationale?: string | null;
+}
+export interface BundleDataset { connection: string; schema?: string | null; table: string; checks: BundleCheck[] }
+export interface Bundle { version: 1; datasets: BundleDataset[] }
+export interface PlanError { path: string; message: string }
+export interface PlanFieldChange { before: unknown; after: unknown }
+export interface PlanAction {
+  dataset: string; name: string; check_id: number | null; check_type: string; column: string | null;
+  rename: boolean; previous_name: string | null; changes: Record<string, PlanFieldChange>;
+}
+export interface PlanSummary { creates: number; updates: number; deletes: number }
+export interface PlanOut {
+  plan_hash: string; prune: boolean; creates: PlanAction[]; updates: PlanAction[];
+  deletes: PlanAction[]; errors: PlanError[]; summary: PlanSummary;
+}
+export interface ApplyResultOut { applied: PlanSummary; plan_hash: string }

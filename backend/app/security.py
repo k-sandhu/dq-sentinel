@@ -95,6 +95,9 @@ def get_current_user(
             or path == "/api/v1/runs" and request.method == "GET"
             or re.fullmatch(r"/api/v1/runs/\d+(?:/exceptions)?", path) and request.method == "GET"
             or path == "/api/v1/exceptions/triage" and request.method == "POST"
+            or path == "/api/v1/checks-as-code/export" and request.method == "GET"
+            or path in ("/api/v1/checks-as-code/plan", "/api/v1/checks-as-code/apply")
+            and request.method == "POST"
         )
         if path == "/api/v1/exceptions" and request.query_params.get("assignee") == "me":
             allowed = False

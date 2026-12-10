@@ -7,6 +7,7 @@ from app.api import (
     catalog,
     chat,
     checks,
+    checks_as_code,
     connections,
     contracts,
     custom_dashboards,
@@ -42,6 +43,7 @@ api_router.include_router(monitors.router)
 api_router.include_router(knowledge.router)
 api_router.include_router(contracts.router)
 api_router.include_router(checks.router)
+api_router.include_router(checks_as_code.router)
 api_router.include_router(runs.router)
 api_router.include_router(exceptions_api.router)
 api_router.include_router(incidents.router)

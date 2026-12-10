@@ -162,11 +162,24 @@ def create_check(
     return check
 
 
-def apply_update(db: Session, user: User | None, check: Check, changes: dict[str, Any]) -> Check:
+def apply_update(
+    db: Session,
+    user: User | None,
+    check: Check,
+    changes: dict[str, Any],
+    *,
+    nullable: tuple[str, ...] = (),
+) -> Check:
     """Apply a partial update (``CheckUpdate.model_dump(exclude_unset=True)``),
     re-validate when type-affecting params change, audit, and snapshot a new
     version iff the definition actually changed. Raises ValueError on bad params.
-    Caller commits + refreshes."""
+    Caller commits + refreshes.
+
+    A ``None`` value normally means "leave unchanged" (PATCH semantics). Fields
+    listed in ``nullable`` (only ``schedule_kind``/``schedule_expr`` are honoured)
+    are instead SET to ``None`` when present — the declarative checks-as-code
+    apply (#238) needs to clear a schedule, which PATCH cannot express."""
+    clearable = {f for f in nullable if f in ("schedule_kind", "schedule_expr")}
     for field, allowed in (("severity", _SEVERITIES), ("status", _STATUSES)):
         if changes.get(field) is not None:
             _validate_enum(field, changes[field], allowed)
@@ -187,7 +200,7 @@ def apply_update(db: Session, user: User | None, check: Check, changes: dict[str
     if revalidate:
         check.params = validate_check(check.check_type, check.column_name, check.params)
     for field in ("name", "severity", "rationale", "schedule_kind", "schedule_expr"):
-        if field in changes and changes[field] is not None:
+        if field in changes and (changes[field] is not None or field in clearable):
             setattr(check, field, changes[field])
     # Validate the *resulting* schedule (either field may have changed).
     if ("schedule_kind" in changes and changes["schedule_kind"] is not None) or (
@@ -198,7 +211,9 @@ def apply_update(db: Session, user: User | None, check: Check, changes: dict[str
         check.status = changes["status"]
         check.next_run_at = utcnow() if check.status == "active" else None
 
-    detail: dict[str, Any] = {"fields": [f for f in changes if changes[f] is not None]}
+    detail: dict[str, Any] = {
+        "fields": [f for f in changes if changes[f] is not None or f in clearable]
+    }
     if check.params != old_params:
         detail["params_before"] = old_params
         detail["params_after"] = dict(check.params or {})
