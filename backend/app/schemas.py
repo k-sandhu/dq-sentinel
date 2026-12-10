@@ -860,6 +860,10 @@ class ExceptionOut(ORMModel):
     # --- triage workflow (#56) ---
     assigned_to_id: int | None = None
     assigned_to: str | None = None  # resolved display name ("(inactive)" suffix when deactivated)
+    # Set only on POST /exceptions/triage responses (#212): the row's status immediately
+    # BEFORE that request, read under the row lock. Lets the UI offer an Undo that
+    # re-applies the true prior state (not a possibly stale client-side copy).
+    previous_status: ExceptionStatus | None = None
 
 
 class TriageIn(BaseModel):

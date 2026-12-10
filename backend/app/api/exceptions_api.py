@@ -460,6 +460,10 @@ def triage(
             )
 
     now = utcnow()
+    # Prior state, read under the row lock, returned so the UI can offer a real Undo
+    # that re-applies it through this same endpoint (#212) — every undo step is then
+    # an ordinary audited status ExceptionEvent, nothing is rewritten.
+    previous_status = {e.id: e.status for e in excs}
     for e in excs:
         touched = False
         note_recorded = False  # the note reaches the history exactly once (#272)
@@ -504,7 +508,10 @@ def triage(
     audit(db, user, "exception.triage", "exception", None, count=len(excs), status=body.status)
     db.commit()
     refs = ExceptionRefs(db, excs)  # bulk triage returns up to 1000 rows (perf)
-    return [exception_out(db, e, refs) for e in excs]
+    out = [exception_out(db, e, refs) for e in excs]
+    for row in out:
+        row.previous_status = previous_status[row.id]
+    return out
 
 
 def _display_name_for(db: Session, user_id: int) -> str:

@@ -1,3 +1,4 @@
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -251,3 +252,134 @@ def test_due_escalation_sends_and_increments_level(source_db, sends):
     assert incident.next_escalation_at is not None
     assert len(sends) == 1
     assert "Escalation 1" in sends[0]["subject"]
+
+
+def _seed_incident(db, ds, check, *, title, dedupe_key, external_refs=None, seen_offset=0):
+    incident = Incident(
+        dataset_id=ds.id,
+        check_id=check.id,
+        dedupe_key=dedupe_key,
+        title=title,
+        severity="error",
+        status="open",
+        external_refs=external_refs or {},
+        last_seen_at=utcnow() - timedelta(minutes=seen_offset),
+    )
+    db.add(incident)
+    db.flush()
+    return incident
+
+
+def test_list_incidents_q_searches_server_side_with_honest_count(client, admin_headers, source_db):
+    """#210: q is applied server-side over title / check name / dedup key / external refs,
+    X-Total-Count is the FILTERED total, and paging works within the filtered set."""
+    tag = uuid.uuid4().hex[:10]
+    with session_factory()() as db:
+        ds = _make_dataset(db, source_db)
+        check = _make_check(db, ds)
+        other_check = _make_check(db, ds)
+        other_check.name = f"freshness-{tag}"
+        # 30 unrelated incidents push the targets past the first page of 25.
+        for i in range(30):
+            _seed_incident(
+                db, ds, check, title=f"noise {i}", dedupe_key=f"noise-{tag}-{i}", seen_offset=i
+            )
+        target = _seed_incident(
+            db, ds, check, title=f"Orders late {tag}", dedupe_key=f"pd-{tag}-key", seen_offset=100
+        )
+        by_check = _seed_incident(
+            db, ds, other_check, title="unrelated title", dedupe_key=f"other-{tag}", seen_offset=101
+        )
+        by_ref = _seed_incident(
+            db,
+            ds,
+            check,
+            title="ref only",
+            dedupe_key=f"ref-{tag}",
+            external_refs={"pagerduty": f"PDX{tag}REF"},
+            seen_offset=102,
+        )
+        literal = _seed_incident(
+            db, ds, check, title=f"rate 100%_{tag}", dedupe_key=f"lit-{tag}", seen_offset=103
+        )
+        db.commit()
+        ids = {
+            "target": target.id,
+            "by_check": by_check.id,
+            "by_ref": by_ref.id,
+            "literal": literal.id,
+        }
+
+    def search(q, **params):
+        r = client.get(
+            "/api/v1/incidents", params={"q": q, "limit": 25, **params}, headers=admin_headers
+        )
+        assert r.status_code == 200, r.text
+        return [row["id"] for row in r.json()], int(r.headers["X-Total-Count"])
+
+    # Dedup key on "page 2" of the unfiltered list is found, case-insensitively.
+    assert search(f"PD-{tag.upper()}-KEY") == ([ids["target"]], 1)
+    assert search(f"orders late {tag}") == ([ids["target"]], 1)
+    assert search(f"freshness-{tag}") == ([ids["by_check"]], 1)
+    assert search(f"pdx{tag}ref") == ([ids["by_ref"]], 1)
+    # LIKE wildcards match literally, not as wildcards.
+    assert search(f"100%_{tag}") == ([ids["literal"]], 1)
+    assert search("%") == ([ids["literal"]], 1)
+    assert search("_" + tag) == ([ids["literal"]], 1)
+    # Paging within the filtered set: 30 noise rows match "noise ", total is 30 not 34.
+    page1, total = search("noise ")
+    page2, total2 = search("noise ", offset=25)
+    assert total == total2 == 30
+    assert len(page1) == 25 and len(page2) == 5 and not set(page1) & set(page2)
+    assert search("noise ")[0] == page1  # deterministic order
+    # Whitespace-only q is no filter at all.
+    assert search("   ")[1] == 34
+    # Over-long q is rejected rather than silently truncated.
+    too_long = client.get("/api/v1/incidents", params={"q": "x" * 201}, headers=admin_headers)
+    assert too_long.status_code == 422
+
+
+def test_list_incidents_q_never_widens_grant_scope(client, admin_headers, source_db):
+    """#210: a grant-limited user searching another connection's dedup key gets nothing —
+    the search composes with grant scoping (narrows, never widens)."""
+    tag = uuid.uuid4().hex[:10]
+    with session_factory()() as db:
+        visible_ds = _make_dataset(db, source_db)
+        hidden_ds = _make_dataset(db, source_db)
+        visible_check = _make_check(db, visible_ds)
+        hidden_check = _make_check(db, hidden_ds)
+        mine = _seed_incident(
+            db, visible_ds, visible_check, title=f"mine {tag}", dedupe_key=f"mine-{tag}"
+        )
+        _seed_incident(
+            db, hidden_ds, hidden_check, title=f"secret {tag}", dedupe_key=f"secret-{tag}"
+        )
+        db.commit()
+        visible_conn_id, mine_id = visible_ds.connection_id, mine.id
+
+    email = f"inc-scoped-{tag}@example.com"
+    user = client.post(
+        "/api/v1/auth/users",
+        json={"email": email, "password": "scoped123", "role": "viewer"},
+        headers=admin_headers,
+    ).json()
+    granted = client.post(
+        f"/api/v1/auth/users/{user['id']}/grants",
+        json={"connection_id": visible_conn_id, "role": "viewer"},
+        headers=admin_headers,
+    )
+    assert granted.status_code == 201, granted.text
+    token = client.post(
+        "/api/v1/auth/login", json={"email": email, "password": "scoped123"}
+    ).json()["access_token"]
+    scoped = {"Authorization": f"Bearer {token}"}
+
+    hidden = client.get("/api/v1/incidents", params={"q": f"secret-{tag}"}, headers=scoped)
+    assert hidden.status_code == 200
+    assert hidden.json() == [] and hidden.headers["X-Total-Count"] == "0"
+    both = client.get("/api/v1/incidents", params={"q": tag}, headers=scoped)
+    assert [row["id"] for row in both.json()] == [mine_id]
+    assert both.headers["X-Total-Count"] == "1"
+    # The unscoped admin sees both, proving the hidden row really matches the term.
+    admin = client.get("/api/v1/incidents", params={"q": tag}, headers=admin_headers)
+    assert admin.headers["X-Total-Count"] == "2"

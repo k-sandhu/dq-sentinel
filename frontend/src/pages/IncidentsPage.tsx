@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type {
@@ -238,13 +238,17 @@ export default function IncidentsPage() {
   const offset = Number(sp.get("offset") ?? 0);
 
   const updateParams = (patch: Record<string, string>, resetOffset = true) => {
-    const next = new URLSearchParams(sp);
-    for (const [key, value] of Object.entries(patch)) {
-      if (value) next.set(key, value);
-      else next.delete(key);
-    }
-    if (resetOffset) next.delete("offset");
-    setSp(next);
+    // Functional update: the debounced search fires from a timer, so it must patch the
+    // CURRENT params rather than the ones captured when the keystroke happened.
+    setSp((prev) => {
+      const next = new URLSearchParams(prev);
+      for (const [key, value] of Object.entries(patch)) {
+        if (value) next.set(key, value);
+        else next.delete(key);
+      }
+      if (resetOffset) next.delete("offset");
+      return next;
+    });
   };
 
   const listParams = new URLSearchParams();
@@ -253,6 +257,22 @@ export default function IncidentsPage() {
   if (status) listParams.set("status", status);
   if (severity) listParams.set("severity", severity);
   if (datasetId) listParams.set("dataset_id", datasetId);
+  // Search is server-side (#210): the server filters the whole grant-scoped set and
+  // reports the FILTERED total, so a dedup key on "page 2" is found and the pager is honest.
+  if (q) listParams.set("q", q);
+
+  // Debounced search: typing hits the API at ~300ms (same as the exceptions FilterBar)
+  // and always resets to page 1 — a new search over an old offset would show nothing.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const next = qDraft.trim();
+      if (next !== q) updateParams({ q: next });
+    }, 300);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qDraft]);
+  // Keep the input in sync when q changes from outside (back/forward navigation).
+  useEffect(() => setQDraft((cur) => (cur.trim() === q ? cur : q)), [q]);
 
   const { data: datasets } = useQuery({
     queryKey: ["datasets"],
@@ -261,7 +281,7 @@ export default function IncidentsPage() {
 
   const incidents = useQuery({
     queryKey: ["incidents", listParams.toString()],
-    queryFn: () => api.get<IncidentRecord[]>(`/incidents?${listParams.toString()}`),
+    queryFn: () => api.getWithTotal<IncidentRecord[]>(`/incidents?${listParams.toString()}`),
     placeholderData: keepPreviousData,
     refetchInterval: 30_000,
   });
@@ -297,24 +317,13 @@ export default function IncidentsPage() {
     action.mutate({ incident, kind });
   };
 
-  const serverRows = incidents.data ?? [];
-  const rows = q
-    ? serverRows.filter((incident) => {
-        const haystack = [
-          incident.title,
-          incident.dataset_name,
-          incident.check_name,
-          incident.dedupe_key,
-          JSON.stringify(incident.external_refs ?? {}),
-        ]
-          .join(" ")
-          .toLowerCase();
-        return haystack.includes(q.toLowerCase());
-      })
-    : serverRows;
+  const rows = incidents.data?.data ?? [];
+  // Pager range + Next come from the server's filtered total. Only if the header is
+  // unavailable do we fall back to "a full page means there may be more".
+  const total = incidents.data?.total ?? null;
   const from = rows.length === 0 ? 0 : offset + 1;
   const to = offset + rows.length;
-  const canPageNext = serverRows.length === PAGE_SIZE;
+  const canPageNext = total != null ? offset + rows.length < total : rows.length === PAGE_SIZE;
 
   return (
     <div className="page wide">
@@ -353,17 +362,18 @@ export default function IncidentsPage() {
           className="incident-search"
           onSubmit={(e) => {
             e.preventDefault();
-            updateParams({ q: qDraft.trim() });
+            if (qDraft.trim() !== q) updateParams({ q: qDraft.trim() });
           }}
         >
           <input
-            type="text"
-            aria-label="Filter incidents"
+            type="search"
+            aria-label="Search incidents"
             value={qDraft}
             onChange={(e) => setQDraft(e.target.value)}
-            placeholder="Filter title, check, external ref"
+            placeholder="Search title, check, dedup key, external ref"
+            maxLength={200}
           />
-          <button type="submit">Filter</button>
+          <button type="submit">Search</button>
           {q && (
             <button
               type="button"
@@ -477,7 +487,7 @@ export default function IncidentsPage() {
           </div>
           <div className="xw-pager">
             <span className="xw-pager-info">
-              {rows.length === 0 ? "No incidents" : `${from}-${to}`}
+              {rows.length === 0 ? "No incidents" : `${from}-${to}${total != null ? ` of ${fmtNum(total)}` : ""}`}
               {incidents.isFetching ? " ..." : ""}
             </span>
             <span className="xw-pager-btns">
