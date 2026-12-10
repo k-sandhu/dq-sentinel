@@ -60,6 +60,9 @@ export function validateParams(specs: ParamSpec[], values: ParamValues): Record<
     if (spec.type === "number" && !isNumberLike(v)) {
       errors[spec.name] = "Must be a number or date";
     }
+    if (spec.type === "json" && typeof v === "string") {
+      errors[spec.name] = "Must be valid JSON";
+    }
   }
   return errors;
 }
@@ -89,6 +92,62 @@ function textToList(text: string): string[] {
     .split(/[\n,]/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
+}
+
+function jsonText(v: unknown): string {
+  if (v === undefined || v === null) return "";
+  return typeof v === "string" ? v : JSON.stringify(v, null, 2);
+}
+
+// Structured params (e.g. recon_aggregate's `aggregates` list of objects, #230).
+// Holds the analyst's raw text locally so typing isn't reformatted mid-edit; emits
+// the parsed value when the text is valid JSON, else the raw string (which
+// validateParams flags as "Must be valid JSON").
+function JsonTextarea({
+  id,
+  value,
+  invalid,
+  a11y,
+  onChange,
+}: {
+  id: string;
+  value: unknown;
+  invalid: boolean;
+  a11y: Record<string, unknown>;
+  onChange: (v: unknown) => void;
+}) {
+  const [draft, setDraft] = useState(() => jsonText(value));
+  // Re-sync when the value changes from outside (raw-JSON panel, type switch).
+  useEffect(() => {
+    let current: unknown = draft;
+    try {
+      current = JSON.parse(draft);
+    } catch {
+      /* in-progress text: compare as a string */
+    }
+    if (JSON.stringify(current) !== JSON.stringify(value ?? "")) setDraft(jsonText(value));
+  }, [value]); // `draft` deliberately omitted: only an external value change re-syncs
+  return (
+    <textarea
+      id={id}
+      rows={5}
+      value={draft}
+      placeholder='[{"column": "amount", "agg": "sum", "tolerance_pct": 0.01}]'
+      style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+      aria-invalid={invalid || undefined}
+      {...a11y}
+      onChange={(e) => {
+        const text = e.target.value;
+        setDraft(text);
+        if (text.trim() === "") return onChange(undefined);
+        try {
+          onChange(JSON.parse(text));
+        } catch {
+          onChange(text);
+        }
+      }}
+    />
+  );
 }
 
 function Field({
@@ -182,6 +241,10 @@ function Field({
           onChange(list.length ? list : undefined);
         }}
       />
+    );
+  } else if (spec.type === "json") {
+    control = (
+      <JsonTextarea id={id} value={value} invalid={!!error} a11y={a11y} onChange={onChange} />
     );
   } else if (spec.type === "sql") {
     control = (

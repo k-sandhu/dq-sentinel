@@ -19,6 +19,9 @@ export const CHECK_TYPE_LABELS: Record<string, string> = {
   composite_unique: "Composite unique",
   referential_integrity: "Referential integrity",
   aggregate_rule: "Aggregate rule",
+  // Cross-connection reconciliation (#230) — counts/aggregates on both sides.
+  recon_row_count: "Recon: row count",
+  recon_aggregate: "Recon: aggregates",
 };
 
 export function checkTypeLabel(key: string): string {

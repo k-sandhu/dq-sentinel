@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import audit
 from app.core.check_types import validate_check
+from app.core.recon import assert_counterpart_visible
 from app.models import Check, CheckVersion, Dataset, User, utcnow
 
 # The fields a CheckVersion snapshots — i.e. the check *definition*. Lifecycle
@@ -137,6 +138,8 @@ def create_check(
     _validate_enum("schedule_kind", schedule_kind, _SCHEDULE_KINDS, allow_none=True)
     validate_schedule(schedule_kind, schedule_expr)
     normalized = validate_check(check_type, column_name, params or {})
+    # Recon (#230): the author must also see the counterpart connection (404 semantics).
+    assert_counterpart_visible(db, user, check_type, normalized)
     check = Check(
         dataset_id=ds.id,
         name=name or default_check_name(ds, check_type, column_name),
@@ -186,6 +189,7 @@ def apply_update(db: Session, user: User | None, check: Check, changes: dict[str
         check.params = changes["params"]
     if revalidate:
         check.params = validate_check(check.check_type, check.column_name, check.params)
+        assert_counterpart_visible(db, user, check.check_type, check.params)
     for field in ("name", "severity", "rationale", "schedule_kind", "schedule_expr"):
         if field in changes and changes[field] is not None:
             setattr(check, field, changes[field])
@@ -229,6 +233,7 @@ def restore_version(db: Session, user: User | None, check: Check, version: int) 
     check.name = cv.name
     check.column_name = cv.column_name
     check.params = validate_check(check.check_type, cv.column_name, cv.params or {})
+    assert_counterpart_visible(db, user, check.check_type, check.params)
     check.severity = cv.severity
     check.rationale = cv.rationale or ""
     check.schedule_kind = cv.schedule_kind

@@ -464,6 +464,41 @@ export interface Run {
   exception_count: number;
 }
 
+// ---- reconciliation run metrics (#230) — shapes of Run.metrics for recon_* checks ----
+// Side "a" is the check's own (primary) dataset, side "b" the counterpart connection.
+export type ReconBand = "pass" | "warn" | "fail";
+
+export interface ReconRowCountMetrics {
+  count_a: number;
+  count_b: number;
+  delta: number;
+  pct: number; // percent of max(|count_a|, 1)
+  band: ReconBand; // "warn" = near miss: the run passes, no exceptions
+  threshold_mode: "count" | "ratio";
+  warn_at: number | null;
+  fail_at: number | null;
+  duration_a_ms: number;
+  duration_b_ms: number;
+  counterpart_connection_id: number;
+}
+
+export interface ReconMeasure {
+  measure: string; // e.g. "sum(quantity)"
+  a: number | string | null;
+  b: number | string | null;
+  delta: number | null; // null when compared exactly (non-numeric / NULL side)
+  pct: number | null;
+  ok: boolean;
+}
+
+export interface ReconAggregateMetrics {
+  measures: ReconMeasure[];
+  out_of_tolerance: number;
+  duration_a_ms: number;
+  duration_b_ms: number;
+  counterpart_connection_id: number;
+}
+
 // ---- exceptions (workbench: #55 identity, #56 triage workflow, #57 API v2) ----
 export interface ExceptionRecord {
   id: number;

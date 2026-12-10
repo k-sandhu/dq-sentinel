@@ -2071,6 +2071,64 @@ CHECK_TYPES: dict[str, CheckType] = {
 }
 
 
+# ---------------------------------------------------------------- reconciliation (#230)
+# Cross-connection checks live in core/recon.py (imported lazily: recon imports this
+# module's CheckContext/CheckResult). Registered as a separate block so concurrent
+# registry additions merge trivially.
+def _run_recon_row_count(ctx: CheckContext) -> CheckResult:
+    from app.core.recon import run_recon_row_count
+
+    return run_recon_row_count(ctx)
+
+
+def _run_recon_aggregate(ctx: CheckContext) -> CheckResult:
+    from app.core.recon import run_recon_aggregate
+
+    return run_recon_aggregate(ctx)
+
+
+_RECON_COUNTERPART_PARAMS = [
+    _p("counterpart_connection_id", "number", True, None,
+       "Id of the connection to reconcile against (raw id until the counterpart picker ships, #232). "
+       "You must be granted on it"),
+    _p("counterpart_table", "string", False, None, "Counterpart table (set this OR counterpart_sql)"),
+    _p("counterpart_schema", "string", False, None, "Counterpart schema (optional, with counterpart_table)"),
+    _p("counterpart_sql", "sql", False, None, "Counterpart SELECT (set this OR counterpart_table); read-only"),
+]
+
+CHECK_TYPES.update({
+    c.key: c
+    for c in [
+        CheckType(
+            "recon_row_count", "Reconciliation: row count",
+            "Row count must agree with a counterpart table on another connection (migration cutover, "
+            "replication, custodian vs book). Counts only: no rows leave either source. The counterpart "
+            "connection is entered as a raw id for now.", False,
+            [*_RECON_COUNTERPART_PARAMS,
+             _p("threshold_mode", "string", False, "count",
+                "count = |a-b| rows | ratio = |a-b| / max(|a|,1) as a fraction (0.05 = 5%)"),
+             _p("warn_at", "number", False, None,
+                "Gap at/above this is a near miss (metrics band=warn; the run still passes)"),
+             _p("fail_at", "number", True, 0, "Gap at/above this fails the run (0 = any difference fails)")],
+            _run_recon_row_count,
+        ),
+        CheckType(
+            "recon_aggregate", "Reconciliation: aggregates",
+            "Column aggregates (sum/min/max/avg/count_distinct) must agree with a counterpart on another "
+            "connection within tolerance. Only aggregate values cross connections. The counterpart "
+            "connection is entered as a raw id for now.", False,
+            [*_RECON_COUNTERPART_PARAMS,
+             _p("aggregates", "json", True, [],
+                'JSON list: [{"column": "qty", "agg": "sum", "counterpart_column": "quantity", '
+                '"tolerance_abs": 0, "tolerance_pct": 0.01}]. agg is sum|min|max|avg|count_distinct; '
+                "at least one tolerance each (tolerance_pct is in percent); a measure fails when it "
+                "exceeds any tolerance set")],
+            _run_recon_aggregate,
+        ),
+    ]
+})
+
+
 def validate_check(check_type: str, column_name: str | None, params: dict[str, Any]) -> dict[str, Any]:
     """Validate type/column/params at creation time. Returns normalized params."""
     ct = CHECK_TYPES.get(check_type)
@@ -2144,6 +2202,10 @@ def validate_check(check_type: str, column_name: str | None, params: dict[str, A
         normalized["baseline"] = mode
     if check_type in ("composite_unique", "referential_integrity", "aggregate_rule"):
         _validate_relational(check_type, column_name, normalized)
+    if check_type in ("recon_row_count", "recon_aggregate"):
+        from app.core.recon import validate_recon_params
+
+        normalized = validate_recon_params(check_type, normalized)
     return normalized
 
 

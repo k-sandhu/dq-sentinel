@@ -13,6 +13,7 @@ from app.core.audit import audit
 from app.core.check_types import CHECK_TYPES
 from app.core.generator import heuristic_proposals
 from app.core.profiler import summarize_profile_for_llm
+from app.core.recon import assert_counterpart_visible
 from app.core.runner import run_check
 from app.core.scheduler import claim_due_slot
 from app.db import get_db
@@ -232,6 +233,8 @@ def run_now(
     user: models.User = Depends(require_role("editor")),
 ):
     check = _check_for_edit(db, user, check_id)
+    # Recon (#230): the triggering user must also see the counterpart (404 semantics).
+    assert_counterpart_visible(db, user, check.check_type, check.params or {})
     # Consume an already-due scheduled slot BEFORE running (#257). A freshly
     # created active check is due immediately, so without this the worker claimed
     # the standing slot seconds later and the analyst got the same failure twice
