@@ -15,8 +15,9 @@ DB. Only params the route *declares* as integers are checked — a free-text
 import types
 import typing
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
 from fastapi.dependencies.utils import get_flat_dependant
+from fastapi.requests import HTTPConnection
 
 INT64_MAX = 2**63 - 1
 INT64_MIN = -(2**63)
@@ -39,7 +40,11 @@ def _out_of_range(raw: str) -> bool:
     return not INT64_MIN <= value <= INT64_MAX
 
 
-def reject_out_of_range_ints(request: Request) -> None:
+def reject_out_of_range_ints(request: HTTPConnection) -> None:
+    # HTTPConnection (not Request) so the dependency also resolves on the router's
+    # WebSocket routes; those authenticate in-band and are left to their handler.
+    if request.scope.get("type") != "http":
+        return
     route = request.scope.get("route")
     dependant = getattr(route, "dependant", None)
     if dependant is None:
