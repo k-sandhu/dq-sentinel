@@ -351,7 +351,8 @@ export interface CheckTypeInfo {
   label: string;
   description: string;
   needs_column: boolean;
-  params: { name: string; type: string; required: boolean; default: unknown; description: string }[];
+  // `options` is set on enum-like params (e.g. threshold_mode: count | ratio, #199).
+  params: { name: string; type: string; required: boolean; default: unknown; description: string; options?: unknown[] }[];
 }
 
 export interface GenerateResult {
@@ -424,6 +425,16 @@ export interface DataContractDiff {
   added: string[];
   removed: string[];
   changed: string[];
+}
+
+/** `Run.metrics.effective_threshold` — the band a run was judged against (#199). */
+export interface EffectiveThreshold {
+  threshold_mode: "count" | "ratio";
+  fail_at: number;
+  warn_at: number | null;
+  threshold_source: "check" | "monitor_pack" | "default";
+  /** Observed value compared to the band: the violation count, or violations / rows in ratio mode. */
+  basis: number;
 }
 
 export interface Run {

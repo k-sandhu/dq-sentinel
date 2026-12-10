@@ -6,6 +6,7 @@ import type { Check, Dataset, ExceptionRecord, Health, RcaSession, Run } from ".
 import { canEdit, useAuth } from "../auth";
 import { checkTypeLabel } from "../lib/checkMeta";
 import { fmtDateTime, fmtNum, fmtValue } from "../lib/format";
+import { describeThreshold, effectiveThreshold } from "../lib/thresholds";
 import { EmptyState, ErrorBox, Icon, NotFoundState, Spinner, StatCard, StatusPill } from "../components/ui";
 
 function metricValue(value: unknown): string {
@@ -116,7 +117,10 @@ export default function RunDetailPage() {
   // never render a blank page.
   if (!run) return <NotFoundState what={`Run #${id}`} backTo="/runs" backLabel="Back to runs" />;
 
-  const metrics = Object.entries(run.metrics ?? {});
+  // effective_threshold gets its own "observed vs band" row below instead of a JSON blob (#199).
+  const metrics = Object.entries(run.metrics ?? {}).filter(([k]) => k !== "effective_threshold");
+  const threshold = effectiveThreshold(run.metrics);
+  const thresholdText = threshold ? describeThreshold(threshold) : null;
   const customSql = typeof check?.params?.sql === "string" ? check.params.sql : null;
   const canStartRca = canEdit(user) && health.data?.llm_enabled && ["fail", "warn", "error"].includes(run.status);
 
@@ -183,6 +187,16 @@ export default function RunDetailPage() {
                   <td style={{ fontWeight: 700 }}>Finished</td>
                   <td>{fmtDateTime(run.finished_at)}</td>
                 </tr>
+                {thresholdText && (
+                  <tr>
+                    <td style={{ fontWeight: 700 }}>Threshold</td>
+                    <td data-testid="run-threshold">
+                      <strong>{thresholdText.observed}</strong>
+                      <span style={{ color: "var(--text-light)" }}> vs {thresholdText.band}</span>
+                      <div style={{ color: "var(--text-light)", fontSize: 12.5, marginTop: 2 }}>{thresholdText.source}</div>
+                    </td>
+                  </tr>
+                )}
                 {run.error_message && (
                   <tr>
                     <td style={{ fontWeight: 700 }}>Error</td>
