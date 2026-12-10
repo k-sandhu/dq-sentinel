@@ -1,8 +1,16 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router";
-import type { RcaAction, RcaEvidence, RcaHypothesis, RcaReport as RcaReportShape, RcaSession, TranscriptStep } from "../api/types";
+import type {
+  RcaAction,
+  RcaEvidence,
+  RcaHypothesis,
+  RcaReport as RcaReportShape,
+  RcaSession,
+  RcaUpstream,
+  TranscriptStep,
+} from "../api/types";
 import { fmtDateTime } from "../lib/format";
-import { rcaToMarkdown } from "../lib/rcaExport";
+import { hasRcaFindings, rcaToMarkdown } from "../lib/rcaExport";
 import Markdown from "./Markdown";
 import { Icon, Modal, Spinner, StatusPill } from "./ui";
 
@@ -265,6 +273,73 @@ function ActionsList({ actions, session }: { actions: RcaAction[]; session: RcaS
   );
 }
 
+/** Upstream tables (#32): lineage + owner-declared sources with their check health at
+ *  investigation time — context the backend assembled, not model output. */
+export function UpstreamSection({ upstream, datasetId }: { upstream: RcaUpstream[]; datasetId: number }) {
+  return (
+    <section className="rca-section" aria-labelledby={`rca-upstream-${datasetId}`}>
+      <h4 id={`rca-upstream-${datasetId}`}>Upstream</h4>
+      {upstream.length === 0 ? (
+        <p className="rca-muted">
+          No upstream tables found. Views are traced from their definitions; for physical tables, declare upstream
+          tables on the <Link to={`/datasets/${datasetId}/knowledge`}>Knowledge tab</Link> so future
+          investigations check them.
+        </p>
+      ) : (
+        <div className="table-wrap">
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Table</th>
+                <th>Source</th>
+                <th>Check health</th>
+                <th>Recent failures</th>
+              </tr>
+            </thead>
+            <tbody>
+              {upstream.map((u) => (
+                <tr key={u.table}>
+                  <td>
+                    {u.dataset_id ? <Link to={`/datasets/${u.dataset_id}`}>{u.table}</Link> : <code>{u.table}</code>}
+                  </td>
+                  <td>{u.source || "-"}</td>
+                  <td>
+                    {u.dataset_id ? (
+                      <>
+                        <StatusPill value={u.health} />
+                        {u.open_exceptions > 0 && (
+                          <span className="rca-muted"> {u.open_exceptions} open exceptions</span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="rca-muted">not monitored</span>
+                    )}
+                  </td>
+                  <td>
+                    {(u.recent_failures ?? []).length === 0 ? (
+                      <span className="rca-muted">none</span>
+                    ) : (
+                      <ul className="rca-upstream-failures">
+                        {u.recent_failures.map((f, i) => (
+                          <li key={`${f.run_id ?? i}`}>
+                            <StatusPill value={f.status} /> {f.check}
+                            {f.check_type && <span className="rca-muted"> ({f.check_type})</span>}
+                            {f.at && <span className="rca-muted"> at {fmtDateTime(f.at)}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function StructuredReport({ session, report }: { session: RcaSession; report: RcaReportShape }) {
   const hypotheses = Array.isArray(report.hypotheses) ? report.hypotheses : [];
   const evidence = Array.isArray(report.evidence) ? report.evidence : [];
@@ -301,6 +376,8 @@ function StructuredReport({ session, report }: { session: RcaSession; report: Rc
         <ActionsList actions={actions} session={session} />
       </section>
 
+      <UpstreamSection upstream={Array.isArray(report.upstream) ? report.upstream : []} datasetId={session.dataset_id} />
+
       {/* The narrative report is still written alongside the structured one — keep it
           reachable rather than dropping it when the structured view renders. */}
       {session.report_md.trim() && (
@@ -316,12 +393,15 @@ function StructuredReport({ session, report }: { session: RcaSession; report: Rc
 }
 
 function LegacyReport({ session }: { session: RcaSession }) {
+  // The model may skip the structured half while we still captured upstream context.
+  const upstream = session.report_json?.upstream ?? [];
   return (
     <>
       {session.root_cause_summary && (
         <div className="info-box" style={{ fontWeight: 600 }}>{session.root_cause_summary}</div>
       )}
       <Markdown>{session.report_md}</Markdown>
+      {upstream.length > 0 && <UpstreamSection upstream={upstream} datasetId={session.dataset_id} />}
     </>
   );
 }
@@ -360,7 +440,11 @@ export default function RcaReport({ session }: { session: RcaSession }) {
         </>
       ) : (
         <>
-          {report ? <StructuredReport session={session} report={report} /> : <LegacyReport session={session} />}
+          {report && hasRcaFindings(report) ? (
+            <StructuredReport session={session} report={report} />
+          ) : (
+            <LegacyReport session={session} />
+          )}
           {session.transcript?.length > 0 && <Transcript steps={session.transcript} />}
         </>
       )}

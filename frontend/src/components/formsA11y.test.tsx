@@ -276,6 +276,7 @@ const KNOWLEDGE: Knowledge = {
   slo_window_days: null,
   slo_enabled: true,
   pii_columns: [],
+  upstream_tables: [],
   notes: "",
 };
 
