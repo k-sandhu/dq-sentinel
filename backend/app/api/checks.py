@@ -103,7 +103,14 @@ def list_checks(
                 needle, escape=LIKE_ESCAPE
             )
         )
-    return [check_out(c) for c in query.order_by(models.Check.dataset_id, models.Check.id).all()]
+    checks = query.order_by(models.Check.dataset_id, models.Check.id).all()
+    # One IN(...) name lookup instead of a lazy `check.dataset` load per distinct
+    # dataset (perf: ~400 extra queries for an enterprise-sized check list).
+    ds_ids = {c.dataset_id for c in checks}
+    names = dict(
+        db.query(models.Dataset.id, models.Dataset.table_name).filter(models.Dataset.id.in_(ds_ids))
+    ) if ds_ids else {}
+    return [check_out(c, names.get(c.dataset_id, "")) for c in checks]
 
 
 @router.get("/{check_id}", response_model=schemas.CheckOut)

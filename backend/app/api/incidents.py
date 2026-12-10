@@ -103,7 +103,33 @@ def list_incidents(
         .limit(min(max(limit, 1), 200))
         .all()
     )
-    return [_incident_out(db, incident) for incident in incidents]
+    return _incident_outs(db, incidents)
+
+
+def _incident_outs(db: Session, incidents: list[models.Incident]) -> list[schemas.IncidentOut]:
+    """Serialize a page with two IN(...) name lookups instead of a dataset + check
+    fetch per row (perf: a 50-row page cost ~100 extra queries). Same display
+    fields as ``_incident_out``."""
+    ds_ids = {i.dataset_id for i in incidents}
+    check_ids = {i.check_id for i in incidents}
+    ds_names = {
+        did: display or table
+        for did, display, table in db.query(
+            models.Dataset.id, models.Dataset.display_name, models.Dataset.table_name
+        ).filter(models.Dataset.id.in_(ds_ids))
+    } if ds_ids else {}
+    check_names = dict(
+        db.query(models.Check.id, models.Check.name).filter(models.Check.id.in_(check_ids))
+    ) if check_ids else {}
+    outs = []
+    for incident in incidents:
+        out = schemas.IncidentOut.model_validate(incident)
+        if incident.dataset_id in ds_names:
+            out.dataset_name = ds_names[incident.dataset_id]
+        if incident.check_id in check_names:
+            out.check_name = check_names[incident.check_id]
+        outs.append(out)
+    return outs
 
 
 @router.get("/{incident_id}", response_model=schemas.IncidentDetailOut)
