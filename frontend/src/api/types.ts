@@ -446,6 +446,16 @@ export interface DataContractDiff {
   changed: string[];
 }
 
+/** `Run.metrics.effective_threshold` — the band a run was judged against (#199). */
+export interface EffectiveThreshold {
+  threshold_mode: "count" | "ratio";
+  fail_at: number;
+  warn_at: number | null;
+  threshold_source: "check" | "monitor_pack" | "default";
+  /** Observed value compared to the band: the violation count, or violations / rows in ratio mode. */
+  basis: number;
+}
+
 export interface Run {
   id: number;
   check_id: number;

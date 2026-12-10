@@ -9,10 +9,9 @@ import type { CheckTypeInfo } from "../api/types";
 
 export type ParamSpec = CheckTypeInfo["params"][number];
 
-// `tolerance` is a cross-cutting param the runner honours for every check type
-// (allow up to N violations before failing) but it is not in any per-type
-// schema. Surface it as an optional field on every check so analysts never have
-// to reach for raw JSON to set it.
+// Pass/warn/fail threshold params (#199) are cross-cutting: the runner honours
+// them for every check type. The backend declares them on every registry entry;
+// these mirrors are a fallback so an analyst never has to reach for raw JSON.
 const TOLERANCE_SPEC: ParamSpec = {
   name: "tolerance",
   type: "number",
@@ -20,13 +19,79 @@ const TOLERANCE_SPEC: ParamSpec = {
   default: null,
   description: "Allow up to N violations before the check fails",
 };
+const THRESHOLD_MODE_SPEC: ParamSpec = {
+  name: "threshold_mode",
+  type: "string",
+  required: false,
+  default: "count",
+  description: "count compares the violation count; ratio compares violations / rows evaluated",
+  options: ["count", "ratio"],
+};
+const WARN_AT_SPEC: ParamSpec = {
+  name: "warn_at",
+  type: "number",
+  required: false,
+  default: null,
+  description: "Violations above this warn instead of passing (must be <= fail_at; a 0-1 fraction in ratio mode)",
+};
+const FAIL_AT_SPEC: ParamSpec = {
+  name: "fail_at",
+  type: "number",
+  required: false,
+  default: null,
+  description: "Violations above this fail (a 0-1 fraction in ratio mode; count mode defaults to tolerance)",
+};
+const THRESHOLD_SPECS: ParamSpec[] = [TOLERANCE_SPEC, THRESHOLD_MODE_SPEC, WARN_AT_SPEC, FAIL_AT_SPEC];
+const THRESHOLD_NAMES = new Set(THRESHOLD_SPECS.map((s) => s.name));
 
 export type ParamValues = Record<string, unknown>;
 
-/** Param specs to render for a check type, including the universal tolerance field. */
+/** Param specs to render for a check type, including the universal threshold fields. */
 export function paramSpecsFor(specs: ParamSpec[] | undefined): ParamSpec[] {
   const base = specs ?? [];
-  return base.some((p) => p.name === "tolerance") ? base : [...base, TOLERANCE_SPEC];
+  const have = new Set(base.map((p) => p.name));
+  const missing = THRESHOLD_SPECS.filter((p) => !have.has(p.name));
+  return missing.length ? [...base, ...missing] : base;
+}
+
+function toNumber(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
+/**
+ * Cross-field threshold validation — mirrors app/core/thresholds.validate_threshold_params
+ * so the analyst sees the 422 reason inline before submitting.
+ */
+export function validateThresholds(values: ParamValues): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const rawMode = values.threshold_mode;
+  const mode = isEmpty(rawMode) ? "count" : String(rawMode).toLowerCase();
+  if (mode !== "count" && mode !== "ratio") errors.threshold_mode = "Must be count or ratio";
+  const nums: Record<string, number | null> = {};
+  for (const key of ["tolerance", "fail_at", "warn_at"]) {
+    const v = values[key];
+    if (isEmpty(v)) {
+      nums[key] = null;
+      continue;
+    }
+    const n = toNumber(v);
+    nums[key] = n;
+    if (n === null) errors[key] = "Must be a number";
+    else if (n < 0) errors[key] = "Must be 0 or more";
+    else if (mode === "ratio" && key !== "tolerance" && n > 1) errors[key] = "Ratio mode: a fraction between 0 and 1";
+  }
+  if (errors.fail_at || errors.warn_at || errors.tolerance) return errors;
+  if (mode === "count" && nums.fail_at !== null && nums.tolerance !== null && nums.fail_at !== nums.tolerance) {
+    errors.fail_at = "Set either tolerance or fail_at (same count threshold), not both";
+  }
+  if (nums.warn_at !== null) {
+    const fail = nums.fail_at ?? (mode === "count" ? nums.tolerance : null);
+    if (fail === null) errors.warn_at = "Set fail_at too — warn_at must sit at or below it";
+    else if (nums.warn_at > fail) errors.warn_at = "Must be less than or equal to fail_at";
+  }
+  return errors;
 }
 
 function isEmpty(v: unknown): boolean {
@@ -57,14 +122,14 @@ export function validateParams(specs: ParamSpec[], values: ParamValues): Record<
       continue;
     }
     if (isEmpty(v)) continue;
-    if (spec.type === "number" && !isNumberLike(v)) {
+    if (spec.type === "number" && !THRESHOLD_NAMES.has(spec.name) && !isNumberLike(v)) {
       errors[spec.name] = "Must be a number or date";
     }
     if (spec.type === "json" && typeof v === "string") {
       errors[spec.name] = "Must be valid JSON";
     }
   }
-  return errors;
+  return { ...errors, ...validateThresholds(values) };
 }
 
 // Drop empties so the submitted params object stays minimal and matches what the
