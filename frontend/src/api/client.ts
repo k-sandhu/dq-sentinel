@@ -48,43 +48,103 @@ async function parseErrorMessage(resp: Response): Promise<string> {
   return message;
 }
 
-async function ensureOk(resp: Response, path: string): Promise<void> {
-  if (resp.status === 401 && !path.startsWith("/auth/login")) {
-    setToken(null);
-    // Hard navigation can't carry router state — pass the intended location as
-    // ?from= so PostLoginRedirect can restore it after re-auth (deep links must
-    // survive an expired token too, not just a cold logged-out visit).
-    const from = window.location.pathname + window.location.search + window.location.hash;
-    window.location.href =
-      from && from !== "/" && !from.startsWith("/login")
-        ? `/login?from=${encodeURIComponent(from)}`
-        : "/login";
-    throw new ApiError(401, "Session expired");
+// ---- session expiry (#209) -------------------------------------------------
+// Nearly every page polls, so an expired token surfaces mid-edit, not on submit.
+// A hard redirect would destroy whatever the analyst was typing. Instead the
+// AuthProvider registers a re-auth handler (a modal over the still-mounted
+// app); every request that 401s waits on ONE shared re-auth and is retried
+// once with the fresh token, so in-flight saves land and drafts survive. Only
+// when no handler is mounted, or the user declines, do we fall back to the
+// hard redirect — which then flags the expiry so the login card can say why.
+
+/** sessionStorage flag read (and cleared) by LoginPage. Content-free. */
+export const SESSION_EXPIRED_FLAG = "dq:expired";
+
+/** Resolves true once a fresh token is stored, false if the user declined. */
+type ReauthHandler = () => Promise<boolean>;
+let reauthHandler: ReauthHandler | null = null;
+let pendingReauth: Promise<boolean> | null = null;
+
+export function setReauthHandler(handler: ReauthHandler | null): void {
+  reauthHandler = handler;
+}
+
+function redirectToLogin(): void {
+  try {
+    sessionStorage.setItem(SESSION_EXPIRED_FLAG, "1");
+  } catch {
+    /* storage unavailable: the notice is a nicety */
   }
+  const { pathname, search, hash } = window.location;
+  // Already on the login page: navigating again would loop with every poll.
+  if (pathname === "/login" || pathname.startsWith("/login/")) return;
+  // Hard navigation can't carry router state — pass the intended location as
+  // ?from= so PostLoginRedirect can restore it (validated by safeInternalPath).
+  const from = pathname + search + hash;
+  window.location.href = from && from !== "/" ? `/login?from=${encodeURIComponent(from)}` : "/login";
+}
+
+/** true → the caller should retry with the (new) current token. */
+async function recoverFromUnauthorized(sentToken: string | null): Promise<boolean> {
+  // A request sent with an older token 401'd after a re-auth already stored a
+  // fresh one: just retry — never clear the fresh token.
+  const current = getToken();
+  if (current && current !== sentToken) return true;
+  setToken(null);
+  if (!reauthHandler) {
+    redirectToLogin();
+    return false;
+  }
+  if (!pendingReauth) {
+    pendingReauth = reauthHandler()
+      .catch(() => false)
+      .finally(() => {
+        pendingReauth = null;
+      });
+  }
+  const ok = await pendingReauth;
+  if (!ok) redirectToLogin();
+  return ok;
+}
+
+async function ensureOk(resp: Response): Promise<void> {
   if (!resp.ok) {
     throw new ApiError(resp.status, await parseErrorMessage(resp));
   }
 }
 
+/** fetch + the 401 → re-auth → single-retry policy shared by request/download. */
+async function send(path: string, init: { method: string; body?: string; json?: boolean }): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const sentToken = getToken();
+    const resp = await fetch(`${BASE}${path}`, {
+      method: init.method,
+      headers: requestHeaders(init.json ?? false),
+      body: init.body,
+    });
+    if (resp.status !== 401 || path.startsWith("/auth/login")) return resp;
+    if (attempt === 0 && (await recoverFromUnauthorized(sentToken))) continue;
+    if (attempt > 0) redirectToLogin(); // fresh token rejected too: give up
+    throw new ApiError(401, "Session expired");
+  }
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const resp = await fetch(`${BASE}${path}`, {
+  const resp = await send(path, {
     method,
-    headers: requestHeaders(body !== undefined),
+    json: body !== undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
-  await ensureOk(resp, path);
+  await ensureOk(resp);
   if (resp.status === 204) return undefined as T;
   return (await resp.json()) as T;
 }
 
 async function download(path: string, filename: string): Promise<void> {
-  const resp = await fetch(`${BASE}${path}`, {
-    method: "GET",
-    headers: requestHeaders(),
-  });
+  const resp = await send(path, { method: "GET" });
 
-  await ensureOk(resp, path);
+  await ensureOk(resp);
 
   const blob = await resp.blob();
   const url = URL.createObjectURL(blob);

@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
+import { SESSION_EXPIRED_FLAG } from "../api/client";
 import { useAuth } from "../auth";
 import { Icon } from "../components/ui";
 
@@ -10,6 +11,23 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  // Tell the truth about why the user is here (#209): read-and-clear the flag
+  // the API client sets before an expiry redirect. Read in the (pure) lazy
+  // initializer, clear in an effect — StrictMode double-invokes initializers.
+  const [expired] = useState(() => {
+    try {
+      return sessionStorage.getItem(SESSION_EXPIRED_FLAG) === "1";
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem(SESSION_EXPIRED_FLAG);
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -33,6 +51,11 @@ export default function LoginPage() {
           </span>
           DQ Sentinel
         </div>
+        {expired && !error && (
+          <div className="info-box" role="alert">
+            Session expired — sign in to continue where you left off.
+          </div>
+        )}
         {error && <div className="error-box">{error}</div>}
         <label className="field">
           Email
