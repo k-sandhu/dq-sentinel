@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
 import { Link } from "react-router";
-import { api } from "../../api/client";
+import { ApiError, api } from "../../api/client";
 import { qk } from "../../api/queryKeys";
 import type {
   Assignee,
@@ -20,7 +20,7 @@ import { canEdit, useAuth } from "../../auth";
 import { checkTypeLabel } from "../../lib/checkMeta";
 import { fmtDateTime, fmtRelative, fmtValue } from "../../lib/format";
 import { Icon, Spinner } from "../ui";
-import { SevBadge, StatusPill, TRIAGE_ACTIONS } from "./shared";
+import { CONFLICT_MESSAGE, SevBadge, StatusPill, TRIAGE_ACTIONS } from "./shared";
 
 function paramSummary(check: Check | undefined): string {
   if (!check || !check.params) return "";
@@ -43,6 +43,7 @@ export default function DetailPanel({
   onTriage: (
     ids: number[],
     payload: { status?: string; note?: string; assigned_to_id?: number | null; clear_assignee?: boolean },
+    opts?: { onSuccess?: () => void },
   ) => void;
   triaging: boolean;
   returnFocusRef: MutableRefObject<HTMLElement | null>;
@@ -84,18 +85,30 @@ export default function DetailPanel({
     queryFn: () => api.get<ExceptionAttribution>(`/exceptions/${exc.id}/attribution`),
   });
 
+  const refreshException = () => {
+    void qc.invalidateQueries({ queryKey: qk.exceptionEvents.detail(exc.id) });
+    void qc.invalidateQueries({ queryKey: qk.exceptions.all });
+  };
+
+  // Optimistic concurrency (#166): send the version this panel rendered so a
+  // teammate's concurrent change 409s instead of being silently overwritten.
+  // The typed comment is cleared only on success — a conflict keeps it.
   const addComment = useMutation({
-    mutationFn: () => api.post<ExceptionEvent>(`/exceptions/${exc.id}/comments`, { comment }),
+    mutationFn: () =>
+      api.post<ExceptionEvent>(`/exceptions/${exc.id}/comments`, { comment, expected_version: exc.version }),
     onSuccess: () => {
       setComment("");
-      qc.invalidateQueries({ queryKey: qk.exceptionEvents.detail(exc.id) });
-      qc.invalidateQueries({ queryKey: qk.exceptions.all });
+      refreshException();
+    },
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) refreshException();
     },
   });
+  const commentConflict = addComment.error instanceof ApiError && addComment.error.status === 409;
 
   function act(status: string) {
-    onTriage([exc.id], { status, note: note || undefined });
-    setNote("");
+    // Clear the note only once the triage lands: a 409/500 must not eat it.
+    onTriage([exc.id], { status, note: note || undefined }, { onSuccess: () => setNote("") });
   }
 
   const lastRun = exc.last_run_id ?? exc.run_id;
@@ -261,6 +274,20 @@ export default function DetailPanel({
               >
                 Comment
               </button>
+            </div>
+          )}
+          {editable && addComment.isError && (
+            <div className="error-box xw-comment-error" role="alert">
+              {commentConflict ? (
+                <>
+                  {CONFLICT_MESSAGE} Your comment is kept.{" "}
+                  <button type="button" className="small ghost" onClick={refreshException}>
+                    Refresh
+                  </button>
+                </>
+              ) : (
+                (addComment.error as Error).message || "Comment failed"
+              )}
             </div>
           )}
         </div>

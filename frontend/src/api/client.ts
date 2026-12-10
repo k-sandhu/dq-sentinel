@@ -34,6 +34,9 @@ async function parseErrorMessage(resp: Response): Promise<string> {
   try {
     const data = await resp.json();
     if (typeof data.detail === "string") message = data.detail;
+    // Structured detail ({message, conflict_ids, ...}) — e.g. the 409 optimistic-
+    // concurrency conflict (#156/#166): surface its human message.
+    else if (data.detail && typeof data.detail.message === "string") message = data.detail.message;
     else if (Array.isArray(data.detail)) {
       message = data.detail
         .map((d: { loc?: unknown[]; msg?: string }) => `${(d.loc ?? []).join(".")}: ${d.msg}`)

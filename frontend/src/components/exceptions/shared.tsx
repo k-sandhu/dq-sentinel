@@ -53,6 +53,9 @@ export const SORT_OPTIONS: { key: string; label: string }[] = [
 
 export const PAGE_SIZE = 50;
 export const SELECTION_CAP = 1000; // mirror the API bulk cap (#56)
+/** Optimistic-concurrency 409 (#166): the whole payload was stale. Distinct from
+ * the partial-success "already triaged by someone else" toast. */
+export const CONFLICT_MESSAGE = "Changed since you loaded — refreshed. Review and retry.";
 
 /** Convert a `seen_since` preset key to an ISO timestamp at request time. */
 export function seenSinceToIso(preset: SeenSince): string | null {
