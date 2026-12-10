@@ -473,7 +473,25 @@ class KnowledgeIn(BaseModel):
     slo_window_days: int | None = Field(default=None, gt=0)
     slo_enabled: bool = True
     pii_columns: list[str] = []
+    # Tables this one is loaded from (#32) — "table" or "schema.table". Covers physical
+    # tables whose lineage can't be derived from a view definition; the RCA agent is
+    # told to investigate them. Future target for OpenLineage ingestion.
+    upstream_tables: list[str] = Field(default_factory=list, max_length=50)
     notes: str = ""
+
+    @field_validator("upstream_tables", mode="before")
+    @classmethod
+    def _clean_upstream_tables(cls, v: Any) -> Any:
+        if v is None:
+            return []
+        if not isinstance(v, list):
+            return v
+        out: list[str] = []
+        for item in v:
+            name = str(item).strip() if item is not None else ""
+            if name and name.lower() not in {o.lower() for o in out}:
+                out.append(name[:255])
+        return out
 
 
 class KnowledgeOut(KnowledgeIn):
@@ -954,7 +972,28 @@ class RcaEvidence(BaseModel):
 
 class RcaAction(BaseModel):
     action: str
-    kind: Literal["fix_data", "fix_pipeline", "adjust_check", "investigate"]
+    kind: Literal["fix_data", "fix_pipeline", "adjust_check", "investigate", "upstream"]
+
+
+class RcaUpstreamFailure(BaseModel):
+    check: str
+    check_type: str = ""
+    status: str = ""
+    run_id: int | None = None
+    at: datetime | None = None
+
+
+class RcaUpstream(BaseModel):
+    """An upstream table of the investigated dataset with its check health at
+    investigation time (#32). Assembled from lineage, not written by the model."""
+
+    table: str
+    source: str = ""  # "view definition" | "declared by owner"
+    dataset_id: int | None = None
+    health: str = "unknown"
+    failing_checks: int = 0
+    open_exceptions: int = 0
+    recent_failures: list[RcaUpstreamFailure] = Field(default_factory=list)
 
 
 class RcaReport(BaseModel):
@@ -967,6 +1006,7 @@ class RcaReport(BaseModel):
     likely_cause: str = ""
     recommended_actions: list[RcaAction] = Field(default_factory=list)
     confidence: Literal["low", "medium", "high"] | None = None
+    upstream: list[RcaUpstream] = Field(default_factory=list)
 
 
 # Keys that identify a stored payload as one of *our* structured reports. Every field

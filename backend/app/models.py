@@ -192,6 +192,8 @@ class TableKnowledge(Base):
     slo_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     slo_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     pii_columns: Mapped[list] = mapped_column(JSON, default=list)  # column names redacted in LLM prompts
+    # Tables this one is loaded from (#32): RCA lineage context for physical tables.
+    upstream_tables: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     notes: Mapped[str] = mapped_column(Text, default="")
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
