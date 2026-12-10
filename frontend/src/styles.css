@@ -1119,6 +1119,8 @@ details.chat-activity summary:hover { color: var(--text); }
 details.chat-activity[open] summary { border-bottom: 1px solid var(--border-light); }
 details.chat-activity pre { margin: 8px 10px; }
 .badge.danger { background: #fde9e9; border-color: #f5c2c2; color: var(--danger-dark); }
+.badge.warn { background: #fff4e0; border-color: #f0d29a; color: #7a4a00; }
+html[data-theme="dark"] .badge.warn { background: #3a2c12; border-color: #6b5023; color: #f3c97a; }
 html[data-theme="dark"] .badge.danger { background: rgba(237, 110, 110, 0.16); border-color: rgba(237, 110, 110, 0.35); color: #f09090; }
 
 .chat-chart { border: 1px solid var(--border-light); border-radius: 8px; padding: 12px 14px 6px; margin: 10px 0; }

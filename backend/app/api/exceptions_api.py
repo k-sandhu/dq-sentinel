@@ -15,6 +15,7 @@ from app.api.serialize import ExceptionRefs, exception_event_out, exception_out
 from app.core.attribution import build_attribution
 from app.core.audit import audit
 from app.core.events import record_event
+from app.core.snooze import lapse_expired
 from app.db import get_db
 from app.models import utcnow
 from app.security import (
@@ -163,6 +164,10 @@ def list_exceptions(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
+    # Expired snoozes lapse at read time (#61) so the list is truthful without a
+    # worker sweep. Usually a no-op indexed probe; only commits when it changed rows.
+    if lapse_expired(db, utcnow()):
+        db.commit()
     query = _filtered(db, current_user=user, **filters)
     total = query.count()
     limit = min(max(limit, 1), 500)
@@ -412,6 +417,8 @@ def triage(
     # 422 if the body would do nothing.
     if body.status is None and not body.note and body.assigned_to_id is None and not body.clear_assignee:
         raise HTTPException(422, "Nothing to do: provide a status, note, or assignment change")
+    if body.snooze_hours is not None and body.status != "muted":
+        raise HTTPException(422, "snooze_hours requires status='muted'")
     # Validate a new assignee references an active user (deactivated users keep
     # existing assignments but cannot receive new ones).
     if body.assigned_to_id is not None:
@@ -460,6 +467,10 @@ def triage(
             )
 
     now = utcnow()
+    # Lapse any expired snoozes in this batch first (#61) — keeps the API truthful
+    # for worker-less deployments and gives the event trail its "snooze expired".
+    lapse_expired(db, now, ids=[e.id for e in excs])
+    snooze_until = now + timedelta(hours=body.snooze_hours) if body.snooze_hours else None
     for e in excs:
         touched = False
         note_recorded = False  # the note reaches the history exactly once (#272)
@@ -473,6 +484,18 @@ def triage(
             )
             touched = True
             note_recorded = bool(body.note)  # carried by the transition itself
+        # Snooze bookkeeping (#61): any status write resets it; a muted+snooze_hours
+        # write (re)sets the expiry, even when the row was already muted.
+        if body.status is not None:
+            new_until = snooze_until if body.status == "muted" else None
+            if new_until != e.snoozed_until:
+                e.snoozed_until = new_until
+                if new_until is not None:
+                    record_event(
+                        db, e, "system", user_id=user.id,
+                        comment=f"snoozed until {new_until:%Y-%m-%d %H:%M} UTC ({body.snooze_hours}h)",
+                    )
+                touched = True
         # Assignment change (+ event); assignee name goes in the comment.
         if body.assigned_to_id is not None:
             e.assigned_to_id = body.assigned_to_id
@@ -501,7 +524,10 @@ def triage(
             e.marked_at = now
             e.version = (e.version or 1) + 1  # optimistic-concurrency bump (#156)
     # One audit row per batch (#30); ExceptionEvent has the per-row record (#56).
-    audit(db, user, "exception.triage", "exception", None, count=len(excs), status=body.status)
+    audit(
+        db, user, "exception.triage", "exception", None, count=len(excs), status=body.status,
+        snooze_hours=body.snooze_hours,
+    )
     db.commit()
     refs = ExceptionRefs(db, excs)  # bulk triage returns up to 1000 rows (perf)
     return [exception_out(db, e, refs) for e in excs]

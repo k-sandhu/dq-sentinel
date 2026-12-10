@@ -11,6 +11,7 @@ from app.connectors.sa import connector_for
 from app.core import check_authoring, incidents
 from app.core.audit import audit
 from app.core.check_types import CHECK_TYPES
+from app.core.flakiness import flaky_check_ids
 from app.core.generator import heuristic_proposals
 from app.core.profiler import summarize_profile_for_llm
 from app.core.runner import run_check
@@ -103,7 +104,12 @@ def list_checks(
                 needle, escape=LIKE_ESCAPE
             )
         )
-    return [check_out(c) for c in query.order_by(models.Check.dataset_id, models.Check.id).all()]
+    checks = query.order_by(models.Check.dataset_id, models.Check.id).all()
+    flaky = flaky_check_ids(db, [c.id for c in checks])  # one windowed query for the page (#61)
+    outs = [check_out(c) for c in checks]
+    for out in outs:
+        out.flaky = out.id in flaky
+    return outs
 
 
 @router.get("/{check_id}", response_model=schemas.CheckOut)
@@ -118,7 +124,9 @@ def get_check(
     if check is None or check.status == "archived":
         raise HTTPException(404, "Check not found")
     assert_dataset_visible(db, user, check.dataset_id)
-    return check_out(check)
+    out = check_out(check)
+    out.flaky = check.id in flaky_check_ids(db, [check.id])  # (#61)
+    return out
 
 
 @router.post("", response_model=schemas.CheckOut, status_code=201)

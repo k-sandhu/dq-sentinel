@@ -461,6 +461,42 @@ class ScorecardSummaryOut(BaseModel):
 
 
 # ---- knowledge ----
+class MaintenanceWindow(BaseModel):
+    """Recurring load window (#61); see core/windows.py for semantics."""
+
+    days: list[int] = Field(min_length=1, max_length=7)
+    start: str
+    end: str
+    tz: str = "UTC"
+
+    @field_validator("days")
+    @classmethod
+    def _days(cls, v: list[int]) -> list[int]:
+        if any(d < 0 or d > 6 for d in v):
+            raise ValueError("days must be weekday numbers 0 (Monday) to 6 (Sunday)")
+        return sorted(set(v))
+
+    @field_validator("start", "end")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        from app.core.windows import parse_hhmm
+
+        try:
+            parse_hhmm(v)
+        except ValueError as exc:
+            raise ValueError(f"time must be HH:MM (00:00-23:59), got {v!r}") from exc
+        return v
+
+    @field_validator("tz")
+    @classmethod
+    def _tz(cls, v: str) -> str:
+        from app.core.windows import valid_tz
+
+        if not valid_tz(v):
+            raise ValueError(f"unknown IANA timezone {v!r}")
+        return v
+
+
 class KnowledgeIn(BaseModel):
     business_context: str = ""
     known_issues: str = ""
@@ -474,12 +510,18 @@ class KnowledgeIn(BaseModel):
     slo_enabled: bool = True
     pii_columns: list[str] = []
     notes: str = ""
+    maintenance_windows: list[MaintenanceWindow] = Field(default_factory=list, max_length=50)
 
 
 class KnowledgeOut(KnowledgeIn):
     model_config = ConfigDict(from_attributes=True)
     dataset_id: int
     updated_at: datetime | None = None
+
+    @field_validator("maintenance_windows", mode="before")
+    @classmethod
+    def _null_windows(cls, v):
+        return v or []  # rows predating 0015 hold NULL
 
 
 # ---- checks ----
@@ -525,6 +567,9 @@ class CheckOut(ORMModel):
     last_run_at: datetime | None
     last_status: str | None
     created_at: datetime
+    # Noise controls (#61): outcome flipped >= 3 times in the last 10 runs
+    # (core/flakiness.py). Only computed by the checks list/get endpoints.
+    flaky: bool = False
 
 
 class CheckVersionOut(ORMModel):
@@ -836,6 +881,7 @@ class ExceptionOut(ORMModel):
     # --- triage workflow (#56) ---
     assigned_to_id: int | None = None
     assigned_to: str | None = None  # resolved display name ("(inactive)" suffix when deactivated)
+    snoozed_until: datetime | None = None  # muted until then, then lapses to open (#61)
 
 
 class TriageIn(BaseModel):
@@ -848,6 +894,9 @@ class TriageIn(BaseModel):
     # Optimistic concurrency (#156): id -> version the client last read. When
     # present, triage 409s if any listed row changed underneath the client.
     expected_versions: dict[int, int] | None = None
+    # Noise controls (#61): with status="muted", mute only for this many hours
+    # (cap 30 days) — the record lapses back to open afterwards.
+    snooze_hours: int | None = Field(default=None, ge=1, le=720)
 
 
 class ExceptionEventOut(ORMModel):

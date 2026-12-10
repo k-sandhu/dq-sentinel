@@ -22,6 +22,15 @@ import { fmtDateTime, fmtRelative, fmtValue } from "../../lib/format";
 import { Icon, Spinner } from "../ui";
 import { SevBadge, StatusPill, TRIAGE_ACTIONS } from "./shared";
 
+/** Snooze presets (hours); the backend caps snooze_hours at 720 (30 days). */
+const SNOOZE_OPTIONS: { hours: number; label: string }[] = [
+  { hours: 4, label: "for 4 hours" },
+  { hours: 24, label: "for 1 day" },
+  { hours: 72, label: "for 3 days" },
+  { hours: 168, label: "for 1 week" },
+  { hours: 720, label: "for 30 days" },
+];
+
 function paramSummary(check: Check | undefined): string {
   if (!check || !check.params) return "";
   const entries = Object.entries(check.params).filter(([, v]) => v !== null && v !== "");
@@ -42,7 +51,13 @@ export default function DetailPanel({
   onClose: () => void;
   onTriage: (
     ids: number[],
-    payload: { status?: string; note?: string; assigned_to_id?: number | null; clear_assignee?: boolean },
+    payload: {
+      status?: string;
+      note?: string;
+      assigned_to_id?: number | null;
+      clear_assignee?: boolean;
+      snooze_hours?: number;
+    },
   ) => void;
   triaging: boolean;
   returnFocusRef: MutableRefObject<HTMLElement | null>;
@@ -98,6 +113,11 @@ export default function DetailPanel({
     setNote("");
   }
 
+  function snooze(hours: number) {
+    onTriage([exc.id], { status: "muted", snooze_hours: hours, note: note || undefined });
+    setNote("");
+  }
+
   const lastRun = exc.last_run_id ?? exc.run_id;
 
   return (
@@ -128,6 +148,11 @@ export default function DetailPanel({
             First seen {fmtRelative(exc.first_seen_at)} · last seen {fmtRelative(exc.last_seen_at)}
             {exc.assigned_to ? ` · assigned to ${exc.assigned_to}` : " · unassigned"}
           </div>
+          {exc.status === "muted" && exc.snoozed_until && (
+            <div className="xw-panel-meta" data-testid="snoozed-until">
+              Snoozed until {fmtDateTime(exc.snoozed_until)}, then reopens automatically
+            </div>
+          )}
         </div>
 
         {/* 2. Triage actions */}
@@ -145,6 +170,28 @@ export default function DetailPanel({
                   {a.label}
                 </button>
               ))}
+              {/* Snooze = mute with an expiry (#61); capped at 30 days server-side. */}
+              <label className="sr-only" htmlFor={`snooze-${exc.id}`}>
+                Snooze until
+              </label>
+              <select
+                id={`snooze-${exc.id}`}
+                className="small"
+                value=""
+                disabled={triaging}
+                title="Mute until a set time, then reopen automatically"
+                onChange={(e) => {
+                  const hours = Number(e.target.value);
+                  if (hours) snooze(hours);
+                }}
+              >
+                <option value="">Snooze…</option>
+                {SNOOZE_OPTIONS.map((o) => (
+                  <option key={o.hours} value={o.hours}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="xw-panel-row">
               <select

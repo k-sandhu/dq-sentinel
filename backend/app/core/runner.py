@@ -12,6 +12,7 @@ from app.connectors.sa import connector_for
 from app.core import incidents
 from app.core.check_types import CheckContext, CheckResult, run_check_type
 from app.core.events import record_event
+from app.core.snooze import lapse, snooze_expired
 from app.models import Check, CheckRun, ExceptionEvent, ExceptionRecord, Profile, utcnow
 from app.observability import CHECK_RUN_SECONDS, CHECK_RUNS, EXCEPTIONS_RECORDED
 
@@ -124,6 +125,8 @@ def _reconcile_exceptions(
         match.outlier_score = score
         match.row_data = row  # latest snapshot (same data class as before — PII posture unchanged)
 
+        if snooze_expired(match, now):
+            lapse(db, match)  # expired snooze (#61): the re-sighting counts as open again
         if match.status in ("open", "acknowledged"):
             pass  # bumps only; no status change
         elif match.status in ("expected", "muted"):
