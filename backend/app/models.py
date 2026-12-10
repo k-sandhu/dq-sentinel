@@ -438,6 +438,8 @@ class ExceptionRecord(Base):
         Index("ix_exc_status_last_seen", "status", "last_seen_at"),
         # --- exceptions workbench (#56): "assigned to me" queues ---
         Index("ix_exc_assigned", "assigned_to_id", "status"),
+        # --- operations analytics (#248): windowed noise-funnel range scan ---
+        Index("ix_exc_first_seen", "first_seen_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
