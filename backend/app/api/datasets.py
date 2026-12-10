@@ -12,6 +12,7 @@ from app.connectors.sa import connector_for
 from app.core import schema_monitor, scorecards
 from app.core.deletion import cleanup_dataset_dependents
 from app.core.monitors import ensure_monitor_pack, reconcile_monitor_pack
+from app.core.pii_detect import refresh_pii_suggestions
 from app.core.profiler import jsonable, profile_dataset
 from app.db import get_db
 from app.models import utcnow
@@ -195,6 +196,8 @@ def run_profile(
         pass
     db.flush()
     reconcile_monitor_pack(db, ds, profile, actor_id=user.id)
+    # PII suggestions from the evidence just stored (#245); never raises.
+    refresh_pii_suggestions(db, ds, profile)
     db.commit()
     db.refresh(profile)
     return _profile_out(profile)

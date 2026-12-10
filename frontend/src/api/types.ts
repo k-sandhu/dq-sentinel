@@ -239,6 +239,16 @@ export interface ScorecardHistory {
   points: ScorecardHistoryPoint[]; // oldest first, then key for multi-series requests
 }
 
+/** Profile-time PII classification suggestion (#245). Evidence is counts and
+ * categories only — never a sampled value. Only `pii_columns` is enforced. */
+export interface PiiSuggestion {
+  column: string;
+  category: string; // email | phone | national_id | credit_card | ip_address | date_of_birth | person_name | address | financial | demographic | other
+  score: number; // 0..1
+  reasons: string[];
+  status: "suggested" | "accepted" | "dismissed";
+}
+
 export interface Knowledge {
   dataset_id?: number;
   business_context: string;
@@ -254,6 +264,8 @@ export interface Knowledge {
   pii_columns: string[];
   notes: string;
   updated_at?: string | null;
+  // Read-only here: send it only to change it (omitted = server keeps its copy).
+  pii_suggestions?: PiiSuggestion[];
 }
 
 export interface Check {

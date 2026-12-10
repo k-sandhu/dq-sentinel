@@ -461,6 +461,21 @@ class ScorecardSummaryOut(BaseModel):
 
 
 # ---- knowledge ----
+class PiiSuggestion(BaseModel):
+    """A profile-time PII classification suggestion (#245). Evidence is counts and
+    categories only — never a sampled value. Only ``pii_columns`` is enforced."""
+
+    column: str
+    category: str = "other"
+    score: float = Field(ge=0, le=1)
+    reasons: list[str] = []
+    status: Literal["suggested", "accepted", "dismissed"] = "suggested"
+
+
+class PiiDecisionIn(BaseModel):
+    column: str = Field(min_length=1, max_length=255)
+
+
 class KnowledgeIn(BaseModel):
     business_context: str = ""
     known_issues: str = ""
@@ -474,12 +489,21 @@ class KnowledgeIn(BaseModel):
     slo_enabled: bool = True
     pii_columns: list[str] = []
     notes: str = ""
+    # None = "leave the stored suggestions alone". A stale form must never wipe the
+    # suggestions a fresh profile just computed (put_knowledge pops None).
+    pii_suggestions: list[PiiSuggestion] | None = None
 
 
 class KnowledgeOut(KnowledgeIn):
     model_config = ConfigDict(from_attributes=True)
     dataset_id: int
     updated_at: datetime | None = None
+    pii_suggestions: list[PiiSuggestion] = []
+
+    @field_validator("pii_suggestions", mode="before")
+    @classmethod
+    def _none_is_empty(cls, v: Any) -> Any:
+        return v or []
 
 
 # ---- checks ----
