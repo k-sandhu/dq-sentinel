@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useDeferredValue, useMemo } from "react";
 import { useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type { Check } from "../api/types";
@@ -42,18 +43,30 @@ export default function ChecksPage() {
     queryFn: () => api.get<Check[]>("/checks"),
   });
 
-  const proposals = (data ?? []).filter((c) => c.status === "proposed");
-  const inView = (data ?? []).filter((c) => view === "proposals" ? c.status === "proposed" : c.status !== "proposed" && c.status !== "archived");
-  const needle = search.toLowerCase();
-  const shown = inView.filter(
-    (c) =>
-      (view === "proposals" || ((filter === "all" || c.status === filter) && (lastStatuses.length === 0 || lastStatuses.includes(c.last_status ?? "unknown")))) &&
-      (!needle ||
-        c.name.toLowerCase().includes(needle) ||
-        (c.column_name ?? "").toLowerCase().includes(needle) ||
-        c.dataset_name.toLowerCase().includes(needle) ||
-        c.check_type.includes(needle)),
+  // Memoized so ChecksTable receives the same array (and can skip its sort and
+  // its memoized rows) unless the data or a filter actually changed. Search is
+  // deferred: the input stays instant while filtering a few thousand checks
+  // runs as an interruptible low-priority render.
+  const deferredSearch = useDeferredValue(search);
+  const lastStatusKey = lastStatuses.join("\u0000");
+  const proposals = useMemo(() => (data ?? []).filter((c) => c.status === "proposed"), [data]);
+  const inView = useMemo(
+    () => (data ?? []).filter((c) => view === "proposals" ? c.status === "proposed" : c.status !== "proposed" && c.status !== "archived"),
+    [data, view],
   );
+  const shown = useMemo(() => {
+    const needle = deferredSearch.toLowerCase();
+    const wanted = lastStatusKey ? lastStatusKey.split("\u0000") : [];
+    return inView.filter(
+      (c) =>
+        (view === "proposals" || ((filter === "all" || c.status === filter) && (wanted.length === 0 || wanted.includes(c.last_status ?? "unknown")))) &&
+        (!needle ||
+          c.name.toLowerCase().includes(needle) ||
+          (c.column_name ?? "").toLowerCase().includes(needle) ||
+          c.dataset_name.toLowerCase().includes(needle) ||
+          c.check_type.includes(needle)),
+    );
+  }, [inView, view, filter, lastStatusKey, deferredSearch]);
 
   return (
     <div className="page">

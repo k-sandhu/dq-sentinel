@@ -43,13 +43,18 @@ function priority(check: Check): number {
   return ({ error: 0, fail: 1, warn: 2, pass: 4 } as Record<string, number>)[check.last_status ?? ""] ?? 3;
 }
 
+// One shared collator: String#localeCompare with no arguments uses the same
+// default-locale ordering but builds collation state on every call, which
+// dominates sorting a few thousand checks (3 string compares per comparison).
+const collate = new Intl.Collator().compare;
+
 /** Urgency first, then column within each urgency band: passing rows never
  * separate a failure from another failure, even across different columns. */
 export function orderCheckResults(checks: Check[], showDataset: boolean): Check[] {
   return [...checks].sort((a, b) => priority(a) - priority(b)
-    || (showDataset ? a.dataset_name.localeCompare(b.dataset_name) : 0)
-    || (a.column_name ?? "").localeCompare(b.column_name ?? "")
-    || a.name.localeCompare(b.name)
+    || (showDataset ? collate(a.dataset_name, b.dataset_name) : 0)
+    || collate(a.column_name ?? "", b.column_name ?? "")
+    || collate(a.name, b.name)
     || a.id - b.id);
 }
 

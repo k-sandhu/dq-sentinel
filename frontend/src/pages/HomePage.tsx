@@ -1,7 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { type CSSProperties, Fragment, type ReactNode, useState } from "react";
+import { type CSSProperties, Fragment, lazy, type ReactNode, Suspense, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api } from "../api/client";
 import { qk } from "../api/queryKeys";
 import type {
@@ -16,14 +15,12 @@ import RunsTable from "../components/RunsTable";
 import { EmptyState, ErrorBox, Icon, Spinner } from "../components/ui";
 import { fmtDuration, fmtNum, fmtPct } from "../lib/format";
 
-const TOOLTIP_STYLE = {
-  fontSize: 12,
-  borderRadius: 8,
-  border: "1px solid var(--border)",
-  background: "var(--card)",
-  color: "var(--text-dark)",
-};
-const AXIS = { fontSize: 11, fill: "var(--text-light)" };
+// recharts (+ the d3/lodash chunk it pulls) is the heaviest thing Home touches
+// and it only draws one panel, so it loads off the route's critical path.
+// HomePage starts the import on mount, in parallel with its queries, so the
+// chart is normally ready by the time the data that feeds it arrives.
+const loadRunTrendChart = () => import("../components/RunTrendChart");
+const RunTrendChart = lazy(loadRunTrendChart);
 
 type Tone = "ok" | "warn" | "danger" | "neutral";
 
@@ -236,17 +233,10 @@ function RunTrendPanel({
       ) : trend.length === 0 ? (
         <EmptyState title="No recent runs" hint="Scheduled and manual check runs will appear here." />
       ) : (
-        <ResponsiveContainer width="100%" height={210}>
-          <BarChart data={trend} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
-            <XAxis dataKey="label" tick={AXIS} tickLine={false} axisLine={{ stroke: "var(--border)" }} />
-            <YAxis tick={AXIS} tickLine={false} axisLine={false} allowDecimals={false} />
-            <Tooltip cursor={{ fill: "var(--hover)" }} contentStyle={TOOLTIP_STYLE} />
-            <Bar dataKey="passed" stackId="a" fill="var(--ok)" />
-            <Bar dataKey="warned" stackId="a" fill="var(--yellow)" />
-            <Bar dataKey="failed" stackId="a" fill="var(--danger)" />
-            <Bar dataKey="errored" stackId="a" fill="var(--danger-deep)" radius={[2, 2, 0, 0]} />
-          </BarChart>
-        </ResponsiveContainer>
+        // Same-height placeholder: no layout shift if the chunk is still in flight.
+        <Suspense fallback={<div style={{ height: 210 }} aria-hidden="true" />}>
+          <RunTrendChart trend={trend} />
+        </Suspense>
       )}
     </div>
   );
@@ -532,6 +522,11 @@ function DatasetsByRisk({
 // ── page ──────────────────────────────────────────────────────────────────────────
 
 export default function HomePage() {
+  useEffect(() => {
+    // Warm-up only: a failed fetch surfaces through lazy() + the route's
+    // ErrorBoundary when the chart actually renders, not as an unhandled rejection.
+    loadRunTrendChart().catch(() => {});
+  }, []);
   const dashboardQuery = useQuery({ queryKey: ["dashboard"], queryFn: () => api.get<Dashboard>("/dashboard"), refetchInterval: 30_000 });
   const summaryQuery = useQuery({ queryKey: ["scorecards", "summary"], queryFn: () => api.get<ScorecardSummary>("/scorecards/summary"), refetchInterval: 60_000, retry: false });
   const consoleQuery = useQuery({ queryKey: ["dashboard", "console"], queryFn: () => api.get<DashboardConsole>("/dashboard/console"), refetchInterval: 60_000, retry: false });
