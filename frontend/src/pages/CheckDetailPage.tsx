@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, ApiError } from "../api/client";
+import { invalidateCheckCaches } from "../api/invalidate";
 import { qk } from "../api/queryKeys";
 import type { Check, Run } from "../api/types";
 import { canEdit, useAuth } from "../auth";
@@ -45,7 +46,7 @@ export default function CheckDetailPage() {
   const check = checksQuery.data ?? null;
 
   const runsQuery = useQuery({
-    queryKey: ["runs", { checkId }],
+    queryKey: qk.runs.byCheck(checkId),
     queryFn: () => api.get<Run[]>(`/runs?check_id=${checkId}&limit=100`),
     enabled: Number.isFinite(checkId),
     refetchInterval: 20_000,
@@ -54,8 +55,9 @@ export default function CheckDetailPage() {
   const runNow = useMutation({
     mutationFn: () => api.post<Run>(`/checks/${checkId}/run`),
     onSuccess: (run) => {
-      qc.invalidateQueries({ queryKey: ["checks"] }); // prefix covers the detail key
-      qc.invalidateQueries({ queryKey: ["runs"] });
+      // A run moves dataset/home/scorecard rollups too, not just checks + runs
+      // (the checks prefix covers this page's detail key).
+      invalidateCheckCaches(qc);
       navigate(`/runs/${run.id}`);
     },
   });

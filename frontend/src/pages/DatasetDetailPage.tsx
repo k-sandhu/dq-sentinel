@@ -99,8 +99,7 @@ export default function DatasetDetailPage() {
       guard.bypass(() => navigate("/datasets", { replace: true }));
       // Rollups that counted this dataset must recompute immediately.
       qc.invalidateQueries({ queryKey: qk.datasets.all });
-      qc.invalidateQueries({ queryKey: qk.dashboard.all });
-      qc.invalidateQueries({ queryKey: qk.dashboardConsole.all });
+      qc.invalidateQueries({ queryKey: qk.dashboard.all }); // includes the console key
       qc.invalidateQueries({ queryKey: qk.scorecards.all });
       qc.invalidateQueries({ queryKey: qk.reliability.all });
       qc.invalidateQueries({ queryKey: qk.catalog.all });

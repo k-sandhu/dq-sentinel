@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { api } from "../api/client";
+import { qk } from "../api/queryKeys";
 import type { Check, DashboardConsole, DatasetMover } from "../api/types";
 import { EmptyState, ErrorBox, Icon, SeverityDot, Spinner, StatCard, StatusPill } from "../components/ui";
 import { fmtNum, timeAgo } from "../lib/format";
@@ -87,7 +88,9 @@ function MoversList({ movers }: { movers: DatasetMover[] }) {
  *  correctly-filtered triage view. Read-only — viewers can be assignees too. */
 export default function MyWorkPage() {
   const { data, isLoading, error } = useQuery({
-    queryKey: ["dashboard-console"],
+    // Same payload HomePage reads, so the same key: mutations invalidate
+    // qk.dashboard.all, which a private ["dashboard-console"] key never matched.
+    queryKey: qk.dashboard.console(),
     queryFn: () => api.get<DashboardConsole>("/dashboard/console"),
     refetchInterval: 30_000,
   });

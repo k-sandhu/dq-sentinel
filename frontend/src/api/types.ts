@@ -1128,12 +1128,8 @@ export type ChatWsEvent =
 // GET /exceptions returns this envelope; metric/exceptions dashboard widgets read
 // `total` (the count) and `items` (the rows) from it with their stored params, so
 // a widget's number is always identical to the triage queue's for the same filters.
-export interface ExceptionPage {
-  items: ExceptionRecord[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+// (ExceptionPage is declared once, above with the exceptions types — a second
+// identical declaration merged silently and would drift on a one-sided edit.)
 
 // ---- audit log (issue #30) ----
 export interface AuditEntry {
