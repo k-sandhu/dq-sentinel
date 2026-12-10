@@ -15,8 +15,9 @@ DB. Only params the route *declares* as integers are checked — a free-text
 import types
 import typing
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, WebSocketException, status
 from fastapi.dependencies.utils import get_flat_dependant
+from fastapi.requests import HTTPConnection
 
 INT64_MAX = 2**63 - 1
 INT64_MIN = -(2**63)
@@ -39,7 +40,17 @@ def _out_of_range(raw: str) -> bool:
     return not INT64_MIN <= value <= INT64_MAX
 
 
-def reject_out_of_range_ints(request: Request) -> None:
+def _reject(request: HTTPConnection, name: str) -> None:
+    if request.scope.get("type") == "websocket":
+        # HTTPException cannot answer a websocket handshake; policy-violation close.
+        raise WebSocketException(status.WS_1008_POLICY_VIOLATION, f"{name} is out of range")
+    raise HTTPException(422, f"{name} is out of range")
+
+
+def reject_out_of_range_ints(request: HTTPConnection) -> None:
+    # HTTPConnection, not Request: this is a router-level dependency, so it also
+    # runs for the router's websocket routes (chat), where a ``Request`` param
+    # cannot be injected and every handshake failed with a TypeError.
     route = request.scope.get("route")
     dependant = getattr(route, "dependant", None)
     if dependant is None:
@@ -48,10 +59,10 @@ def reject_out_of_range_ints(request: Request) -> None:
     for field in flat.path_params:
         raw = request.path_params.get(field.alias)
         if isinstance(raw, str) and _is_int_annotation(field.field_info.annotation) and _out_of_range(raw):
-            raise HTTPException(422, f"{field.alias} is out of range")
+            _reject(request, field.alias)
     for field in flat.query_params:
         if not _is_int_annotation(field.field_info.annotation):
             continue
         for raw in request.query_params.getlist(field.alias):
             if _out_of_range(raw):
-                raise HTTPException(422, f"{field.alias} is out of range")
+                _reject(request, field.alias)

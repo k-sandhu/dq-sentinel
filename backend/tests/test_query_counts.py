@@ -266,3 +266,77 @@ def test_dashboard_query_budget(client, perf_seeded, fanout_seeded):
     # Pre-batching: ~4 lazy queries per worst-dataset card on top of the counts
     # (~35 total); batched it is the fixed counts + 3 selectin loads.
     assert counter["n"] <= 20, f"/dashboard issued {counter['n']} queries"
+
+
+# ---- perf pass 2: exceptions facets / list count ------------------------------
+
+
+@pytest.fixture(scope="module")
+def facet_seeded(perf_seeded):
+    """Mixed-status rows on the perf dataset so the facets have several buckets."""
+    factory = session_factory()
+    with factory() as db:
+        template = db.query(ExceptionRecord).filter_by(check_id=perf_seeded["check_id"]).first()
+        for i, status in enumerate(["acknowledged", "resolved", "expected", "acknowledged"]):
+            db.add(
+                ExceptionRecord(
+                    dataset_id=perf_seeded["dataset_id"],
+                    check_id=perf_seeded["check_id"],
+                    run_id=template.run_id,
+                    fingerprint=f"qc-facet-{i}",
+                    reason=f"facet row {i}",
+                    row_data={"i": i},
+                    status=status,
+                    first_seen_at=utcnow(),
+                    last_seen_at=utcnow(),
+                )
+            )
+        db.commit()
+    return perf_seeded
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "",
+        "&status=open",
+        "&status=open&status=acknowledged",
+        "&severity=error",
+        "&severity=warn",
+        "&check_type=not_null",
+        "&status=resolved&check_type=not_null",
+        "&check_type=nope",
+    ],
+)
+def test_exceptions_facets_match_list_totals(client, facet_seeded, extra):
+    """Each facet bucket == the list total with that bucket applied in place of the
+    facet's OWN dimension; facets.total == the list total for the same filters."""
+    h = facet_seeded["h"]
+    base = f"dataset_id={facet_seeded['dataset_id']}{extra}"
+    facets = client.get(f"/api/v1/exceptions/facets?{base}", headers=h).json()
+
+    def list_total(qs: str) -> int:
+        r = client.get(f"/api/v1/exceptions?{qs}&limit=1", headers=h)
+        assert r.status_code == 200, r.text
+        return r.json()["total"]
+
+    assert facets["total"] == list_total(base)
+    for dim in ("status", "severity", "check_type"):
+        others = "&".join(p for p in base.split("&") if not p.startswith(f"{dim}="))
+        for key, n in facets[dim].items():
+            assert n == list_total(f"{others}&{dim}={key}"), (dim, key, extra)
+        assert sum(facets[dim].values()) == list_total(others)
+
+
+def test_exceptions_facets_query_budget(client, facet_seeded):
+    h = facet_seeded["h"]
+    with count_statements() as counter:
+        resp = client.get(
+            f"/api/v1/exceptions/facets?dataset_id={facet_seeded['dataset_id']}&status=open",
+            headers=h,
+        )
+    assert resp.status_code == 200
+    assert resp.json()["status"].get("acknowledged") == 2
+    # One (status, severity, check_type) cube + one datasets GROUP BY; the old
+    # path ran three single-dimension GROUP BYs + a COUNT(*) subquery.
+    assert counter["n"] <= 4, f"/exceptions/facets issued {counter['n']} queries"
