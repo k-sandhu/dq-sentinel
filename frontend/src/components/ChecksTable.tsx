@@ -1,16 +1,18 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useId, useState } from "react";
+import { Fragment, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api } from "../api/client";
 import { qk } from "../api/queryKeys";
 import type { Check, CheckBulkTransitionOut, CheckTypeInfo, Run } from "../api/types";
 import { canEdit, useAuth } from "../auth";
 import { checkTypeLabel, originLabel } from "../lib/checkMeta";
+import { fmtUtcRun } from "../lib/cron";
 import { describeSchedule, timeAgo } from "../lib/format";
 import CheckHistory from "./CheckHistory";
 import { orderCheckResults, resultGroup } from "./CheckViews";
 import { useConfirm } from "./confirm";
+import ScheduleField, { scheduleError } from "./ScheduleField";
 import CheckParamsForm, { validateParams } from "./CheckParamsForm";
 import { EmptyState, ErrorBox, Icon, Modal, SeverityBadge, StatusPill } from "./ui";
 
@@ -61,17 +63,11 @@ function EditCheckModal({ check, onClose }: { check: Check; onClose: () => void 
   const [scheduleKind, setScheduleKind] = useState(check.schedule_kind ?? "interval");
   const [scheduleExpr, setScheduleExpr] = useState(check.schedule_expr ?? "1440");
   const [params, setParams] = useState<Record<string, unknown>>(check.params ?? {});
-  // useId, not hand-written ids: this modal is rendered from a table that can be
-  // mounted more than once on a page, and duplicate ids point a label at the
-  // wrong input.
-  const uid = useId();
-  const scheduleKindId = `${uid}-schedule-kind`;
-  const scheduleExprId = `${uid}-schedule-expr`;
-  const scheduleGroupId = `${uid}-schedule-group`;
 
   const selected = types?.find((t) => t.key === check.check_type);
   const paramErrors = validateParams(selected?.params ?? [], params);
   const hasParamErrors = Object.keys(paramErrors).length > 0;
+  const scheduleInvalid = scheduleError(scheduleKind, scheduleExpr) !== null;
 
   const dirty =
     name !== check.name ||
@@ -108,7 +104,7 @@ function EditCheckModal({ check, onClose }: { check: Check; onClose: () => void 
           <button
             className="primary"
             onClick={() => save.mutate()}
-            disabled={save.isPending || hasParamErrors}
+            disabled={save.isPending || hasParamErrors || scheduleInvalid}
           >
             Save
           </button>
@@ -129,36 +125,16 @@ function EditCheckModal({ check, onClose }: { check: Check; onClose: () => void 
             <option value="error">error</option>
           </select>
         </label>
-        {/* Two controls, one caption: a <label> can only name the first of them,
-            so the expression box used to reach a screen reader with no name at
-            all — just a placeholder that disappears the moment you type (#260).
-            Group them and name each one. */}
-        <div className="field-set" role="group" aria-labelledby={scheduleGroupId}>
-          <span className="field-caption" id={scheduleGroupId}>
-            Schedule
-          </span>
-          <div style={{ display: "flex", gap: 6 }}>
-            <select
-              id={scheduleKindId}
-              aria-label="Schedule kind"
-              value={scheduleKind}
-              onChange={(e) => setScheduleKind(e.target.value)}
-              style={{ width: 110 }}
-            >
-              <option value="interval">interval</option>
-              <option value="cron">cron</option>
-            </select>
-            <input
-              id={scheduleExprId}
-              type="text"
-              aria-label={scheduleKind === "interval" ? "Interval in minutes" : "Cron expression"}
-              value={scheduleExpr}
-              onChange={(e) => setScheduleExpr(e.target.value)}
-              placeholder={scheduleKind === "interval" ? "minutes, e.g. 1440" : "0 6 * * *"}
-            />
-          </div>
-        </div>
+        <ScheduleField
+          kind={scheduleKind}
+          expr={scheduleExpr}
+          onKindChange={setScheduleKind}
+          onExprChange={setScheduleExpr}
+        />
       </div>
+      {check.next_run_at && !dirty && (
+        <div className="field-hint">Next scheduled run: {fmtUtcRun(new Date(check.next_run_at))}</div>
+      )}
       <div className="field-group-label">
         Parameters
         <span className="field-hint" style={{ fontWeight: 400, marginLeft: 6 }}>
