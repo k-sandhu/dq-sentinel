@@ -75,6 +75,17 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return (await resp.json()) as T;
 }
 
+/** GET a list endpoint that reports its filtered total in `X-Total-Count` (incidents,
+ * runs). `total` is null when the header is missing (e.g. not exposed cross-origin), so
+ * callers can fall back instead of trusting a fabricated number. */
+async function getWithTotal<T>(path: string): Promise<{ data: T; total: number | null }> {
+  const resp = await fetch(`${BASE}${path}`, { method: "GET", headers: requestHeaders() });
+  await ensureOk(resp, path);
+  const raw = resp.headers.get("X-Total-Count");
+  const parsed = raw == null ? NaN : Number(raw);
+  return { data: (await resp.json()) as T, total: Number.isFinite(parsed) ? parsed : null };
+}
+
 async function download(path: string, filename: string): Promise<void> {
   const resp = await fetch(`${BASE}${path}`, {
     method: "GET",
@@ -100,6 +111,7 @@ async function download(path: string, filename: string): Promise<void> {
 
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
+  getWithTotal,
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
   put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body),
   patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),
