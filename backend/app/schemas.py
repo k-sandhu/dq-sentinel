@@ -1843,3 +1843,91 @@ class OpsSummaryOut(BaseModel):
     funnel: OpsFunnelOut
     hygiene: OpsHygieneOut
     daily: list[OpsDailyPointOut] = []
+
+
+# --- checks-as-code bundles (#238) ---------------------------------------------
+# The canonical, portable, secret-free bundle format (docs/checks-as-code-format.md).
+# extra="forbid" everywhere: an unknown key is a typo or a newer format, never
+# something to silently ignore in a file that decides what the scheduler runs.
+class BundleCheckIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=500)
+    type: str = Field(min_length=1, max_length=50)
+    column: str | None = Field(default=None, max_length=255)
+    params: dict[str, Any] = {}
+    severity: Severity = "error"
+    schedule_kind: Literal["interval", "cron"] | None = "interval"
+    schedule_expr: str | None = Field(default="1440", max_length=100)
+    status: Literal["proposed", "active", "disabled"] = "active"
+    # Absent/null = unmanaged (left as-is on update, "" on create).
+    rationale: str | None = None
+
+
+class BundleDatasetIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    connection: str = Field(min_length=1, max_length=255)
+    # ``schema`` shadows a BaseModel attribute, so the field is aliased.
+    schema_name: str | None = Field(default=None, alias="schema", max_length=255)
+    table: str = Field(min_length=1, max_length=255)
+    checks: list[BundleCheckIn] = []
+
+
+class BundleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1]
+    datasets: list[BundleDatasetIn] = []
+
+
+class ChecksAsCodePlanIn(BaseModel):
+    # YAML text or an already-parsed object; parse_bundle validates either.
+    bundle: str | dict[str, Any]
+    prune: bool = False
+
+
+class ChecksAsCodeApplyIn(ChecksAsCodePlanIn):
+    plan_hash: str = Field(min_length=64, max_length=64)
+
+
+class PlanError(BaseModel):
+    path: str
+    message: str
+
+
+class PlanFieldChange(BaseModel):
+    before: Any = None
+    after: Any = None
+
+
+class PlanAction(BaseModel):
+    dataset: str  # "<connection>/<schema>.<table>" (schema omitted when null)
+    name: str
+    check_id: int | None = None  # live check (updates/deletes); None for creates
+    check_type: str
+    column: str | None = None
+    rename: bool = False
+    previous_name: str | None = None  # set when rename=True
+    changes: dict[str, PlanFieldChange] = {}
+
+
+class PlanSummary(BaseModel):
+    creates: int = 0
+    updates: int = 0
+    deletes: int = 0
+
+
+class PlanOut(BaseModel):
+    plan_hash: str
+    prune: bool = False
+    creates: list[PlanAction] = []
+    updates: list[PlanAction] = []
+    deletes: list[PlanAction] = []
+    errors: list[PlanError] = []
+    summary: PlanSummary
+
+
+class ApplyResultOut(BaseModel):
+    applied: PlanSummary
+    plan_hash: str
