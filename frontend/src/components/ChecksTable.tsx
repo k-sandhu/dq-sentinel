@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useId, useState } from "react";
+import { Fragment, memo, useCallback, useId, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api } from "../api/client";
 import { invalidateCheckCaches } from "../api/invalidate";
@@ -153,6 +153,146 @@ function EditCheckModal({ check, onClose }: { check: Check; onClose: () => void 
 // checks table ~15 screens down).
 const PROPOSALS_COLLAPSE_THRESHOLD = 5;
 
+/**
+ * One results row. Memoized because the table re-renders on every piece of
+ * local UI state (run spinner, edit / history modal, bulk notices) and every
+ * 20 s background refetch; with a few hundred checks, re-rendering each row's
+ * links, badges and action menu for a spinner on one of them is the bulk of
+ * that work. Every callback prop is referentially stable (state setters,
+ * TanStack `mutate`, useCallback), so a row re-renders only when its own check
+ * object or running flag changes.
+ */
+const CheckRow = memo(function CheckRow({
+  c,
+  showDataset,
+  editable,
+  running,
+  onOpen,
+  onRun,
+  onEdit,
+  onSetStatus,
+  onHistory,
+  onArchive,
+}: {
+  c: Check;
+  showDataset: boolean;
+  editable: boolean;
+  running: boolean;
+  onOpen: (id: number) => void;
+  onRun: (id: number) => void;
+  onEdit: (c: Check) => void;
+  onSetStatus: (v: { id: number; status: string }) => void;
+  onHistory: (c: Check) => void;
+  onArchive: (c: Check) => void;
+}) {
+  return (
+    <tr className="clickable" onClick={() => onOpen(c.id)}>
+      <td>
+        <div style={{ fontWeight: 600 }}>
+          <Link to={`/checks/${c.id}`} className="row-title-link" onClick={(e) => e.stopPropagation()}>
+            {c.name}
+          </Link>
+        </div>
+        <div style={{ fontSize: 11.5, color: "var(--text-light)" }}>
+          {checkTypeLabel(c.check_type)}
+          {c.column_name ? ` · ${c.column_name}` : ""} ·{" "}
+          <span className={`badge ${c.origin === "llm" ? "ai" : ""}`} style={{ fontSize: 10 }}>
+            {originLabel(c.origin)}
+          </span>
+        </div>
+      </td>
+      {showDataset && (
+        <td>
+          <Link to={`/datasets/${c.dataset_id}/checks`} onClick={(e) => e.stopPropagation()}>
+            {c.dataset_name}
+          </Link>
+        </td>
+      )}
+      <td>
+        <SeverityBadge severity={c.severity} />
+      </td>
+      <td style={{ fontSize: 12, color: "var(--text-light)" }}>
+        {describeSchedule(c.schedule_kind, c.schedule_expr)}
+      </td>
+      <td>
+        <StatusPill value={c.status} />
+      </td>
+      <td>
+        {c.last_status ? (
+          <>
+            <StatusPill value={c.last_status} />{" "}
+            <span style={{ fontSize: 11.5, color: "var(--text-light)" }}>{timeAgo(c.last_run_at)}</span>
+          </>
+        ) : (
+          <span style={{ color: "var(--text-light)" }}>never ran</span>
+        )}
+      </td>
+      {editable && (
+        <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
+          <div className="check-row-controls">
+          <button
+            className="small"
+            disabled={running}
+            onClick={(e) => {
+              e.stopPropagation();
+              onRun(c.id);
+            }}
+            title="Run now"
+          >
+            {running ? <span className="spinner" style={{ width: 12, height: 12 }} /> : <Icon name="play" size={12} />}
+            Run
+          </button>
+          <button className="small" onClick={(e) => { e.stopPropagation(); onEdit(c); }}>Edit</button>
+          <details className="check-row-actions" onClick={(e) => e.stopPropagation()}>
+          <summary aria-label={`More actions for ${c.name}`}>More actions</summary>
+          {c.status === "active" ? (
+            <button
+              className="small"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSetStatus({ id: c.id, status: "disabled" });
+              }}
+            >
+              Pause
+            </button>
+          ) : (
+            <button
+              className="small"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSetStatus({ id: c.id, status: "active" });
+              }}
+            >
+              Resume
+            </button>
+          )}{" "}
+          <button
+            className="small"
+            onClick={(e) => {
+              e.stopPropagation();
+              onHistory(c);
+            }}
+            title="Version history & rollback"
+          >
+            History
+          </button>{" "}
+          <button
+            className="small danger"
+            onClick={(e) => {
+              e.stopPropagation();
+              onArchive(c);
+            }}
+          >
+            Archive
+          </button>
+          </details>
+          </div>
+        </td>
+      )}
+    </tr>
+  );
+});
+
 export default function ChecksTable({
   checks,
   showDataset = true,
@@ -202,8 +342,43 @@ export default function ChecksTable({
     },
   });
 
-  const proposed = checks.filter((c) => c.status === "proposed");
-  const rest = orderCheckResults(checks.filter((c) => c.status !== "proposed" && c.status !== "archived"), showDataset);
+  // Derived once per data change, not on every spinner / modal toggle: the
+  // sort is O(n log n) string compares over the whole list.
+  const proposed = useMemo(() => checks.filter((c) => c.status === "proposed"), [checks]);
+  const rest = useMemo(
+    () => orderCheckResults(checks.filter((c) => c.status !== "proposed" && c.status !== "archived"), showDataset),
+    [checks, showDataset],
+  );
+  // Group heading to insert before row i (null = same group as the row above).
+  const groupHeads = useMemo(() => {
+    const labels = rest.map((c) => resultGroup(c, showDataset));
+    return labels.map((label, i) => (i === 0 || label !== labels[i - 1] ? label : null));
+  }, [rest, showDataset]);
+
+  // Stable row callbacks so the memoized CheckRow can skip re-rendering.
+  const runCheck = runNow.mutate;
+  const setCheckStatus = setStatus.mutate;
+  const archiveCheckMutate = archive.mutate;
+  const openCheck = useCallback((id: number) => navigate(`/checks/${id}`), [navigate]);
+  const archiveCheck = useCallback(
+    async (c: Check) => {
+      if (
+        await confirm({
+          title: "Archive check",
+          danger: true,
+          confirmLabel: "Archive",
+          body: (
+            <>
+              Archive <strong>{c.name}</strong>? It stops running and leaves the
+              active list.
+            </>
+          ),
+        })
+      )
+        archiveCheckMutate(c.id);
+    },
+    [confirm, archiveCheckMutate],
+  );
   // Auto-collapse only when proposals share the page with real checks. When the
   // view is proposals-only (the "proposed" filter, a fresh dataset tab), force
   // the panel open regardless of any earlier Collapse click — a persisted
@@ -449,126 +624,21 @@ export default function ChecksTable({
               <tbody>
                 {rest.map((c, index) => (
                   <Fragment key={c.id}>
-                  {(index === 0 || resultGroup(c, showDataset) !== resultGroup(rest[index - 1], showDataset)) && (
-                    <tr className="check-group"><th scope="rowgroup" colSpan={5 + Number(showDataset) + Number(editable)}>{resultGroup(c, showDataset)}</th></tr>
+                  {groupHeads[index] != null && (
+                    <tr className="check-group"><th scope="rowgroup" colSpan={5 + Number(showDataset) + Number(editable)}>{groupHeads[index]}</th></tr>
                   )}
-                  <tr className="clickable" onClick={() => navigate(`/checks/${c.id}`)}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>
-                        <Link to={`/checks/${c.id}`} className="row-title-link" onClick={(e) => e.stopPropagation()}>
-                          {c.name}
-                        </Link>
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--text-light)" }}>
-                        {checkTypeLabel(c.check_type)}
-                        {c.column_name ? ` · ${c.column_name}` : ""} ·{" "}
-                        <span className={`badge ${c.origin === "llm" ? "ai" : ""}`} style={{ fontSize: 10 }}>
-                          {originLabel(c.origin)}
-                        </span>
-                      </div>
-                    </td>
-                    {showDataset && (
-                      <td>
-                        <Link to={`/datasets/${c.dataset_id}/checks`} onClick={(e) => e.stopPropagation()}>
-                          {c.dataset_name}
-                        </Link>
-                      </td>
-                    )}
-                    <td>
-                      <SeverityBadge severity={c.severity} />
-                    </td>
-                    <td style={{ fontSize: 12, color: "var(--text-light)" }}>
-                      {describeSchedule(c.schedule_kind, c.schedule_expr)}
-                    </td>
-                    <td>
-                      <StatusPill value={c.status} />
-                    </td>
-                    <td>
-                      {c.last_status ? (
-                        <>
-                          <StatusPill value={c.last_status} />{" "}
-                          <span style={{ fontSize: 11.5, color: "var(--text-light)" }}>{timeAgo(c.last_run_at)}</span>
-                        </>
-                      ) : (
-                        <span style={{ color: "var(--text-light)" }}>never ran</span>
-                      )}
-                    </td>
-                    {editable && (
-                      <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                        <div className="check-row-controls">
-                        <button
-                          className="small"
-                          disabled={runningId === c.id}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            runNow.mutate(c.id);
-                          }}
-                          title="Run now"
-                        >
-                          {runningId === c.id ? <span className="spinner" style={{ width: 12, height: 12 }} /> : <Icon name="play" size={12} />}
-                          Run
-                        </button>
-                        <button className="small" onClick={(e) => { e.stopPropagation(); setEditing(c); }}>Edit</button>
-                        <details className="check-row-actions" onClick={(e) => e.stopPropagation()}>
-                        <summary aria-label={`More actions for ${c.name}`}>More actions</summary>
-                        {c.status === "active" ? (
-                          <button
-                            className="small"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setStatus.mutate({ id: c.id, status: "disabled" });
-                            }}
-                          >
-                            Pause
-                          </button>
-                        ) : (
-                          <button
-                            className="small"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setStatus.mutate({ id: c.id, status: "active" });
-                            }}
-                          >
-                            Resume
-                          </button>
-                        )}{" "}
-                        <button
-                          className="small"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setHistoryFor(c);
-                          }}
-                          title="Version history & rollback"
-                        >
-                          History
-                        </button>{" "}
-                        <button
-                          className="small danger"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            if (
-                              await confirm({
-                                title: "Archive check",
-                                danger: true,
-                                confirmLabel: "Archive",
-                                body: (
-                                  <>
-                                    Archive <strong>{c.name}</strong>? It stops running and leaves the
-                                    active list.
-                                  </>
-                                ),
-                              })
-                            )
-                              archive.mutate(c.id);
-                          }}
-                        >
-                          Archive
-                        </button>
-                        </details>
-                        </div>
-                      </td>
-                    )}
-                  </tr>
+                  <CheckRow
+                    c={c}
+                    showDataset={showDataset}
+                    editable={editable}
+                    running={runningId === c.id}
+                    onOpen={openCheck}
+                    onRun={runCheck}
+                    onEdit={setEditing}
+                    onSetStatus={setCheckStatus}
+                    onHistory={setHistoryFor}
+                    onArchive={archiveCheck}
+                  />
                   </Fragment>
                 ))}
               </tbody>
