@@ -78,14 +78,22 @@ def _truncate_row(row: dict[str, Any], max_str: int = 200) -> dict[str, Any]:
 def _sample_where(ctx: CheckContext, where: str, params: dict[str, Any] | None = None) -> CheckResult:
     """Count + sample rows matching a violation WHERE clause."""
     settings = get_settings()
-    count = int(ctx.connector.scalar(f"SELECT COUNT(*) FROM {ctx.ref} WHERE {where}", params) or 0)
+    # Violation count and table total from ONE scan: `CASE WHEN p THEN 1` counts
+    # exactly the rows `WHERE p` keeps (TRUE only; FALSE/UNKNOWN fall to ELSE 0),
+    # so this matches the former COUNT(*) ... WHERE p + separate COUNT(*) pair.
+    agg = ctx.connector.run_select(
+        f"SELECT COUNT(*) AS total, "
+        f"COALESCE(SUM(CASE WHEN {where} THEN 1 ELSE 0 END), 0) AS violations "
+        f"FROM {ctx.ref}",
+        params,
+    )
+    total, count = (int(agg.rows[0][0] or 0), int(agg.rows[0][1] or 0)) if agg.rows else (0, 0)
     rows: list[dict[str, Any]] = []
     if count:
         res = ctx.connector.run_select(
             f"SELECT * FROM {ctx.ref} WHERE {where}", params, limit=settings.exception_sample_rows
         )
         rows = [_truncate_row(dict(zip(res.columns, r, strict=False))) for r in res.rows]
-    total = int(ctx.connector.scalar(f"SELECT COUNT(*) FROM {ctx.ref}") or 0)
     return CheckResult(
         violation_count=count,
         rows_evaluated=total,
