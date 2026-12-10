@@ -195,6 +195,8 @@ class TableKnowledge(Base):
     # Profile-time PII classification SUGGESTIONS (#245): [{column, category, score, reasons,
     # status}]. Never enforced — only pii_columns is; an editor accepts into it.
     pii_suggestions: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    # Tables this one is loaded from (#32): RCA lineage context for physical tables.
+    upstream_tables: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     notes: Mapped[str] = mapped_column(Text, default="")
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

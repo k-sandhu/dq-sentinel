@@ -262,6 +262,8 @@ export interface Knowledge {
   slo_window_days: number | null;
   slo_enabled: boolean;
   pii_columns: string[];
+  /** Tables this one is loaded from (#32); the RCA agent investigates them. */
+  upstream_tables: string[];
   notes: string;
   updated_at?: string | null;
   // Read-only here: send it only to change it (omitted = server keeps its copy).
@@ -643,7 +645,28 @@ export interface RcaEvidence {
 
 export interface RcaAction {
   action: string;
-  kind: "fix_data" | "fix_pipeline" | "adjust_check" | "investigate";
+  kind: "fix_data" | "fix_pipeline" | "adjust_check" | "investigate" | "upstream";
+}
+
+/** A recent non-passing check on an upstream table, at investigation time. */
+export interface RcaUpstreamFailure {
+  check: string;
+  check_type: string;
+  status: string;
+  run_id: number | null;
+  at: string | null;
+}
+
+/** An upstream table of the investigated dataset (#32). Assembled by the backend from
+ *  lineage + owner-declared upstreams — context, not model output. */
+export interface RcaUpstream {
+  table: string;
+  source: string; // "view definition" | "declared by owner"
+  dataset_id: number | null;
+  health: string; // pass | warn | fail | unknown
+  failing_checks: number;
+  open_exceptions: number;
+  recent_failures: RcaUpstreamFailure[];
 }
 
 /** Structured RCA payload (backend `RcaReport` in schemas.py). The API fills every
@@ -657,6 +680,7 @@ export interface RcaReport {
   likely_cause?: string;
   recommended_actions?: RcaAction[];
   confidence?: "low" | "medium" | "high" | null;
+  upstream?: RcaUpstream[];
 }
 
 export interface RcaSession {

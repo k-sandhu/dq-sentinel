@@ -841,6 +841,7 @@ details.step .body { padding: 4px 12px 10px; }
 .rca-action-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border: 1px solid var(--border-light); border-radius: 6px; padding: 9px 10px; }
 .rca-action-text { flex: 1; min-width: 220px; color: var(--text-dark); }
 .rca-muted { color: var(--text-light); font-size: 12.5px; margin: 0; }
+.rca-upstream-failures { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
 .rca-copy-textarea { min-height: 320px; font-family: var(--mono); white-space: pre; }
 
 /* ---------- responsive shell ---------- */

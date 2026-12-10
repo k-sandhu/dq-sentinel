@@ -671,3 +671,36 @@ def _filter_graph(graph: dict[str, Any], keep_tables: set[str]) -> dict[str, Any
 def _table_id_from_column(column_id: str) -> str:
     parts = column_id.rsplit(".", 1)
     return parts[0] if len(parts) == 2 else column_id
+
+
+def upstream_of(graph: dict[str, Any], node_id: str, depth: int = 2, cap: int = 10) -> list[dict[str, Any]]:
+    """Ancestor table nodes of ``node_id`` (issue #32), nearest first.
+
+    Edges flow ``source -> target``, so ancestors are reached by walking edges
+    backwards. Bounded by ``depth`` hops and ``cap`` nodes so the RCA prompt stays
+    small on wide warehouses; an unknown node yields ``[]``.
+    """
+    by_id = {n["id"]: n for n in graph.get("nodes", [])}
+    if node_id not in by_id:
+        return []
+    parents: dict[str, list[str]] = defaultdict(list)
+    for e in graph.get("edges", []):
+        parents[e["target"]].append(e["source"])
+    seen = {node_id}
+    out: list[dict[str, Any]] = []
+    frontier = [node_id]
+    for _ in range(max(depth, 0)):
+        nxt: list[str] = []
+        for nid in frontier:
+            for src in sorted(parents.get(nid, [])):
+                if src in seen or src not in by_id:
+                    continue
+                seen.add(src)
+                out.append(by_id[src])
+                nxt.append(src)
+                if len(out) >= cap:
+                    return out
+        if not nxt:
+            break
+        frontier = nxt
+    return out

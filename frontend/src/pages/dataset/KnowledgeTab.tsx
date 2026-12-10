@@ -20,8 +20,11 @@ const EMPTY: Knowledge = {
   slo_window_days: null,
   slo_enabled: true,
   pii_columns: [],
+  upstream_tables: [],
   notes: "",
 };
+
+const splitList = (text: string) => text.split(",").map((s) => s.trim()).filter(Boolean);
 
 function parseOptionalNumber(raw: string): { value: number | null; invalid: boolean } {
   if (raw.trim() === "") return { value: null, invalid: false };
@@ -35,6 +38,7 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
   const editable = canEdit(user);
   const [form, setForm] = useState<Knowledge>(EMPTY);
   const [piiText, setPiiText] = useState("");
+  const [upstreamText, setUpstreamText] = useState("");
   const [sloTargetText, setSloTargetText] = useState("");
   const [sloWindowText, setSloWindowText] = useState("");
   const [saved, setSaved] = useState(false);
@@ -48,6 +52,9 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
     pii: `${uid}-pii`,
     piiCaption: `${uid}-pii-caption`,
     piiHint: `${uid}-pii-hint`,
+    upstream: `${uid}-upstream`,
+    upstreamCaption: `${uid}-upstream-caption`,
+    upstreamHint: `${uid}-upstream-hint`,
     sloGroup: `${uid}-slo-group`,
     sloEnabled: `${uid}-slo-enabled`,
     sloHint: `${uid}-slo-hint`,
@@ -68,6 +75,7 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
     if (data) {
       setForm({ ...EMPTY, ...data });
       setPiiText((data.pii_columns ?? []).join(", "));
+      setUpstreamText((data.upstream_tables ?? []).join(", "));
       setSloTargetText(data.slo_target_score == null ? "" : String(data.slo_target_score));
       setSloWindowText(data.slo_window_days == null ? "" : String(data.slo_window_days));
     }
@@ -89,7 +97,8 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
         freshness_sla_hours: form.freshness_sla_hours || null,
         slo_target_score: targetParsed.value,
         slo_window_days: windowParsed.value,
-        pii_columns: piiText.split(",").map((s) => s.trim()).filter(Boolean),
+        pii_columns: splitList(piiText),
+        upstream_tables: splitList(upstreamText),
         // Never echo suggestions back: omitted = the server keeps the fresh copy a
         // re-profile may have written since this form loaded (#245).
         pii_suggestions: undefined,
@@ -105,12 +114,12 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
   // Dirty = the loaded form differs from what's on the server (and we're not mid-save).
   const baseline =
     data != null
-      ? `${JSON.stringify({ ...EMPTY, ...data })}|${(data.pii_columns ?? []).join(", ")}|${
-          data.slo_target_score ?? ""
-        }|${data.slo_window_days ?? ""}`
+      ? `${JSON.stringify({ ...EMPTY, ...data })}|${(data.pii_columns ?? []).join(", ")}|${(
+          data.upstream_tables ?? []
+        ).join(", ")}|${data.slo_target_score ?? ""}|${data.slo_window_days ?? ""}`
       : null;
   const dirty =
-    baseline !== null && !save.isPending && `${JSON.stringify(form)}|${piiText}|${sloTargetText}|${sloWindowText}` !== baseline;
+    baseline !== null && !save.isPending && `${JSON.stringify(form)}|${piiText}|${upstreamText}|${sloTargetText}|${sloWindowText}` !== baseline;
 
   // One guard for every way this form can be abandoned: the dataset tab strip, any
   // sidebar/breadcrumb link, a global-search hit, or a tab close (BF-3, #284).
@@ -211,6 +220,24 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
               />
               <div className="field-hint" id={id.piiHint}>
                 Comma-separated. Values in these columns are redacted before being sent to the LLM.
+              </div>
+            </label>
+          </div>
+          <div className="form-row">
+            <label className="field" htmlFor={id.upstream}>
+              <span id={id.upstreamCaption}>Upstream tables</span>
+              <input
+                id={id.upstream}
+                type="text"
+                aria-labelledby={id.upstreamCaption}
+                aria-describedby={id.upstreamHint}
+                value={upstreamText}
+                onChange={(e) => setUpstreamText(e.target.value)}
+                placeholder="erp_export, staging.orders_raw"
+              />
+              <div className="field-hint" id={id.upstreamHint}>
+                Comma-separated. Tables this one is loaded from — the RCA agent will investigate them.
+                Views are detected automatically from their definitions.
               </div>
             </label>
           </div>
