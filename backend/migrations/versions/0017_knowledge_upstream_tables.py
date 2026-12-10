@@ -1,7 +1,7 @@
 """owner-declared upstream tables on table knowledge (#32)
 
-Revision ID: 0015_knowledge_upstream_tables
-Revises: 0014_api_tokens
+Revision ID: 0017_knowledge_upstream_tables
+Revises: 0016_pii_suggestions
 Create Date: 2026-12-10 00:00:00.000000
 
 """
@@ -13,8 +13,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "0015_knowledge_upstream_tables"
-down_revision: str | None = "0014_api_tokens"
+revision: str = "0017_knowledge_upstream_tables"
+down_revision: str | None = "0016_pii_suggestions"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
