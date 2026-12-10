@@ -123,8 +123,14 @@ export default function AssistantPage() {
       const content = text.trim();
       if (!content) return;
       setWsError(null);
+      // Only enter the busy state if the frame actually left: a send on a
+      // socket that dropped between render and keypress used to strand the
+      // composer "busy" with no reply coming. Keep the typed text on failure.
+      if (!socket.send(content)) {
+        setWsError("Not connected to the assistant — reconnect and try again.");
+        return;
+      }
       setBusy(true);
-      socket.send(content);
       setInput("");
     },
     [socket.send],
@@ -181,6 +187,11 @@ export default function AssistantPage() {
   };
 
   const disconnectedMidTurn = busy && socket.state === "closed";
+  // An idle drop (server restart, network blip, expired token) used to leave
+  // the composer disabled with no explanation and no way back but switching
+  // sessions; surface it with the same Reconnect affordance.
+  const disconnectedIdle = !busy && sessionId !== null && socket.state === "closed";
+  const tokenExpired = socket.closeCode === 4401;
 
   return (
     <div className="chat-layout">
@@ -280,6 +291,19 @@ export default function AssistantPage() {
               </button>
             </div>
           )}
+          {disconnectedIdle &&
+            (tokenExpired ? (
+              <div className="info-box">
+                Your sign-in expired. <a href="/login">Sign in again</a> to keep chatting.
+              </div>
+            ) : (
+              <div className="info-box">
+                Disconnected from the assistant.{" "}
+                <button className="small" onClick={socket.reconnect}>
+                  Reconnect
+                </button>
+              </div>
+            ))}
           <div ref={threadEndRef} />
         </div>
 

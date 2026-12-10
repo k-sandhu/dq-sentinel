@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api } from "../api/client";
+import { qk } from "../api/queryKeys";
 import type { Connection, ConnectionHealth, ConnectionTest, EngineInfo } from "../api/types";
 import { isAdmin, useAuth } from "../auth";
 import { useConfirm } from "../components/confirm";
@@ -18,7 +19,7 @@ function AddConnectionModal({ onClose }: { onClose: () => void }) {
   const [testResult, setTestResult] = useState<ConnectionTest | null>(null);
 
   const engines = useQuery({
-    queryKey: ["engines"],
+    queryKey: qk.engines.list(),
     queryFn: () => api.get<EngineInfo[]>("/connections/engines"),
     staleTime: Infinity,
   });
@@ -32,7 +33,7 @@ function AddConnectionModal({ onClose }: { onClose: () => void }) {
   const create = useMutation({
     mutationFn: () => api.post<Connection>("/connections", { name, dsn }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["connections"] });
+      qc.invalidateQueries({ queryKey: qk.connections.all });
       onClose();
     },
   });
@@ -161,12 +162,12 @@ export default function ConnectionsPage() {
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
   const { data, isLoading, error } = useQuery({
-    queryKey: ["connections"],
+    queryKey: qk.connections.list(),
     queryFn: () => api.get<Connection[]>("/connections"),
   });
 
   const health = useQuery({
-    queryKey: ["fleet-health"],
+    queryKey: qk.fleetHealth.list(),
     queryFn: () => api.get<ConnectionHealth[]>("/connections/health"),
     enabled: false, // on demand — probing dozens of sources is deliberate
   });
@@ -175,8 +176,14 @@ export default function ConnectionsPage() {
   const remove = useMutation({
     mutationFn: (id: number) => api.del(`/connections/${id}`),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["connections"] });
-      qc.invalidateQueries({ queryKey: ["datasets"] });
+      qc.invalidateQueries({ queryKey: qk.connections.all });
+      qc.invalidateQueries({ queryKey: qk.datasets.all });
+      // Deleting a connection cascades its datasets' checks/runs/exceptions, so
+      // every rollup that counted them (home, scorecards, check lists) is stale.
+      qc.invalidateQueries({ queryKey: qk.checks.all });
+      qc.invalidateQueries({ queryKey: qk.exceptions.all });
+      qc.invalidateQueries({ queryKey: qk.dashboard.all });
+      qc.invalidateQueries({ queryKey: qk.scorecards.all });
     },
   });
 

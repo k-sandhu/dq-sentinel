@@ -148,6 +148,18 @@ export const qk = {
     all: ["monitor-pack"] as const,
     detail: (datasetId: Id) => ["monitor-pack", datasetId] as const,
   },
+  // Recent run history for a monitor pack's managed checks. Keyed by the check
+  // ids requested so a reconcile that changes the managed set refetches.
+  monitorEvidence: {
+    all: ["monitor-evidence"] as const,
+    byDataset: (datasetId: Id) => ["monitor-evidence", datasetId] as const,
+    detail: (datasetId: Id, checkIds: readonly number[]) =>
+      ["monitor-evidence", datasetId, checkIds] as const,
+  },
+  checkVersions: {
+    all: ["check-versions"] as const,
+    detail: (checkId: Id) => ["check-versions", checkId] as const,
+  },
 
   // === Ad-hoc dashboards (dataset tab) ==================================
   adhoc: {
@@ -287,11 +299,11 @@ export const qk = {
   dashboard: {
     all: ["dashboard"] as const,
     summary: () => ["dashboard"] as const,
+    // The ONLY key for /dashboard/console (HomePage + MyWorkPage). It must stay
+    // under the `dashboard` prefix so qk.dashboard.all invalidations reach it —
+    // a separate ["dashboard-console"] family used to strand My work on stale
+    // data after triage / check runs / incident actions (#214).
     console: () => ["dashboard", "console"] as const,
-  },
-  dashboardConsole: {
-    all: ["dashboard-console"] as const,
-    get: () => ["dashboard-console"] as const,
   },
   customDashboards: {
     all: ["custom-dashboards"] as const,

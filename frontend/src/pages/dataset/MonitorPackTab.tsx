@@ -308,7 +308,7 @@ export default function MonitorPackTab({
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: qk.monitorPack.detail(datasetId) });
-    qc.invalidateQueries({ queryKey: ["monitor-evidence", datasetId] });
+    qc.invalidateQueries({ queryKey: qk.monitorEvidence.byDataset(datasetId) });
     qc.invalidateQueries({ queryKey: qk.checks.all });
     qc.invalidateQueries({ queryKey: qk.datasets.all });
   };
@@ -329,7 +329,7 @@ export default function MonitorPackTab({
 
   const evidenceIds = (packQuery.data?.managed_checks ?? []).slice(0, 100).map((check) => check.id);
   const evidenceQuery = useQuery({
-    queryKey: ["monitor-evidence", datasetId, evidenceIds],
+    queryKey: qk.monitorEvidence.detail(datasetId, evidenceIds),
     queryFn: () => {
       const params = new URLSearchParams({ dataset_id: String(datasetId) });
       evidenceIds.forEach((id) => params.append("check_id", String(id)));

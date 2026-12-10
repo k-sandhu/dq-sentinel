@@ -532,9 +532,9 @@ function DatasetsByRisk({
 // ── page ──────────────────────────────────────────────────────────────────────────
 
 export default function HomePage() {
-  const dashboardQuery = useQuery({ queryKey: ["dashboard"], queryFn: () => api.get<Dashboard>("/dashboard"), refetchInterval: 30_000 });
-  const summaryQuery = useQuery({ queryKey: ["scorecards", "summary"], queryFn: () => api.get<ScorecardSummary>("/scorecards/summary"), refetchInterval: 60_000, retry: false });
-  const consoleQuery = useQuery({ queryKey: ["dashboard", "console"], queryFn: () => api.get<DashboardConsole>("/dashboard/console"), refetchInterval: 60_000, retry: false });
+  const dashboardQuery = useQuery({ queryKey: qk.dashboard.summary(), queryFn: () => api.get<Dashboard>("/dashboard"), refetchInterval: 30_000 });
+  const summaryQuery = useQuery({ queryKey: qk.scorecards.summary(), queryFn: () => api.get<ScorecardSummary>("/scorecards/summary"), refetchInterval: 60_000, retry: false });
+  const consoleQuery = useQuery({ queryKey: qk.dashboard.console(), queryFn: () => api.get<DashboardConsole>("/dashboard/console"), refetchInterval: 60_000, retry: false });
   // Shares the ["reliability"] cache key with /reliability, so the drill-through is
   // already warm and the tile can't disagree with the page it links to.
   const reliabilityQuery = useQuery({ queryKey: qk.reliability.get(), queryFn: () => api.get<Reliability>("/sla/reliability"), refetchInterval: 120_000, retry: false });

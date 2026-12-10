@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { qk } from "../api/queryKeys";
 import type { Check, CheckVersion } from "../api/types";
 import { canEdit, useAuth } from "../auth";
 import { describeSchedule, fmtDateTime } from "../lib/format";
+import { invalidateCheckCaches } from "../api/invalidate";
 import { useConfirm } from "./confirm";
 import { EmptyState, ErrorBox, Icon, SeverityBadge, Spinner } from "./ui";
 
@@ -23,16 +25,16 @@ export default function CheckHistory({ checkId, onRestored }: { checkId: number;
   const confirm = useConfirm();
 
   const { data: versions, isLoading, error } = useQuery({
-    queryKey: ["check-versions", checkId],
+    queryKey: qk.checkVersions.detail(checkId),
     queryFn: () => api.get<CheckVersion[]>(`/checks/${checkId}/versions`),
   });
 
   const restore = useMutation({
     mutationFn: (version: number) => api.post<Check>(`/checks/${checkId}/restore`, { version }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["checks"] });
-      qc.invalidateQueries({ queryKey: ["check-versions", checkId] });
-      qc.invalidateQueries({ queryKey: ["runs"] });
+      // A restore rewrites severity/schedule/params, so it dirties the same
+      // rollups as every other check mutation (incl. this check's versions).
+      invalidateCheckCaches(qc);
       onRestored?.();
     },
   });
