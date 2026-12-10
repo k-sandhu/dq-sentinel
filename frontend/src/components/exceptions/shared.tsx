@@ -53,6 +53,9 @@ export const SORT_OPTIONS: { key: string; label: string }[] = [
 
 export const PAGE_SIZE = 50;
 export const SELECTION_CAP = 1000; // mirror the API bulk cap (#56)
+// Status changes on MORE than this many rows ask first (#212); at or below it, the
+// post-action Undo is the safety net, so routine triage stays friction-free.
+export const CONFIRM_THRESHOLD = 50;
 
 /** Convert a `seen_since` preset key to an ISO timestamp at request time. */
 export function seenSinceToIso(preset: SeenSince): string | null {

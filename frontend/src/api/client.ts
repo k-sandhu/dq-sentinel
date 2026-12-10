@@ -6,9 +6,13 @@ const TOKEN_KEY = "dq_token";
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** The raw `detail` of a JSON error body, when it was structured (e.g. a 409's
+   * `{message, conflict_ids}` from triage) — callers that need more than text. */
+  detail?: unknown;
+  constructor(status: number, message: string, detail?: unknown) {
     super(message);
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -29,20 +33,24 @@ function requestHeaders(hasJsonBody = false): Record<string, string> {
   return headers;
 }
 
-async function parseErrorMessage(resp: Response): Promise<string> {
+async function parseError(resp: Response): Promise<{ message: string; detail?: unknown }> {
   let message = `${resp.status} ${resp.statusText}`;
+  let detail: unknown;
   try {
     const data = await resp.json();
+    detail = data?.detail;
     if (typeof data.detail === "string") message = data.detail;
     else if (Array.isArray(data.detail)) {
       message = data.detail
         .map((d: { loc?: unknown[]; msg?: string }) => `${(d.loc ?? []).join(".")}: ${d.msg}`)
         .join("; ");
+    } else if (data.detail && typeof data.detail === "object" && typeof data.detail.message === "string") {
+      message = data.detail.message; // structured detail, e.g. triage 409 {message, conflict_ids}
     }
   } catch {
     /* non-JSON error body */
   }
-  return message;
+  return { message, detail };
 }
 
 async function ensureOk(resp: Response, path: string): Promise<void> {
@@ -59,7 +67,8 @@ async function ensureOk(resp: Response, path: string): Promise<void> {
     throw new ApiError(401, "Session expired");
   }
   if (!resp.ok) {
-    throw new ApiError(resp.status, await parseErrorMessage(resp));
+    const { message, detail } = await parseError(resp);
+    throw new ApiError(resp.status, message, detail);
   }
 }
 

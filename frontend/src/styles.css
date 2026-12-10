@@ -1446,7 +1446,16 @@ button.primary.cd-danger-btn:hover { background: var(--danger-deep); border-colo
   position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 60;
   background: var(--text-dark); color: var(--card); padding: 9px 16px; border-radius: 8px;
   font-size: 13px; box-shadow: var(--shadow-pop);
+  display: flex; align-items: center; gap: 12px;
 }
+/* Toast actions inherit the toast's inverted palette so contrast tracks the theme. */
+.xw-toast button.xw-toast-action,
+.xw-toast button.xw-toast-dismiss {
+  background: transparent; color: inherit; border: 1px solid currentColor;
+  padding: 2px 10px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.xw-toast button.xw-toast-dismiss { border-color: transparent; padding: 2px 6px; }
+.xw-toast button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .xw-help-table td { padding: 6px 10px; font-size: 13px; }
 .xw-help-table td:first-child { width: 110px; }
 

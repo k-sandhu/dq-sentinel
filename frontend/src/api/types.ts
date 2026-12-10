@@ -473,6 +473,8 @@ export interface ExceptionRecord {
   // triage workflow (#56)
   assigned_to_id: number | null;
   assigned_to: string | null;
+  /** Only on POST /exceptions/triage responses (#212): status right before that request. */
+  previous_status?: ExceptionStatus | null;
 }
 
 export interface ExceptionEvent {
