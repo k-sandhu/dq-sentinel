@@ -10,6 +10,7 @@ from app.core.monitors import (
     normalize_monitor_pack_config,
     reconcile_monitor_pack,
 )
+from app.core.pii_detect import refresh_pii_suggestions
 from app.db import get_db
 from app.models import utcnow
 from app.security import (
@@ -28,6 +29,19 @@ def _get_dataset(db: Session, dataset_id: int, user: models.User) -> models.Data
     not enough (#72/#159). Missing and invisible return the SAME 404 body so
     dataset ids can't be probed."""
     return assert_dataset_visible(db, user, dataset_id)
+
+
+def _refresh_pii(db: Session, ds: models.Dataset) -> None:
+    """Pack enrollment on an already-profiled dataset must not wait for the next
+    manual profile to surface PII suggestions (#245). Never raises."""
+    profile = (
+        db.query(models.Profile)
+        .filter(models.Profile.dataset_id == ds.id)
+        .order_by(models.Profile.id.desc())
+        .first()
+    )
+    if profile is not None:
+        refresh_pii_suggestions(db, ds, profile)
 
 
 @router.get("", response_model=schemas.MonitorPackOut)
@@ -80,6 +94,7 @@ def update_monitor_pack(
         after={"enabled": pack.enabled, "config": normalize_monitor_pack_config(pack.config)},
     )
     out = reconcile_monitor_pack(db, ds, actor_id=user.id)
+    _refresh_pii(db, ds)
     db.commit()
     return out
 
@@ -103,5 +118,6 @@ def reconcile_now(
         dataset_id=ds.id,
     )
     out = reconcile_monitor_pack(db, ds, actor_id=user.id)
+    _refresh_pii(db, ds)
     db.commit()
     return out

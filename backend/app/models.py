@@ -192,6 +192,9 @@ class TableKnowledge(Base):
     slo_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     slo_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     pii_columns: Mapped[list] = mapped_column(JSON, default=list)  # column names redacted in LLM prompts
+    # Profile-time PII classification SUGGESTIONS (#245): [{column, category, score, reasons,
+    # status}]. Never enforced — only pii_columns is; an editor accepts into it.
+    pii_suggestions: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     notes: Mapped[str] = mapped_column(Text, default="")
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

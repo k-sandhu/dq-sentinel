@@ -6,6 +6,7 @@ import type { Knowledge } from "../../api/types";
 import { canEdit, useAuth } from "../../auth";
 import { ErrorBox, Spinner } from "../../components/ui";
 import { useUnsavedGuard } from "../../lib/useUnsavedGuard";
+import PiiSuggestions from "./PiiSuggestions";
 
 const EMPTY: Knowledge = {
   business_context: "",
@@ -89,6 +90,9 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
         slo_target_score: targetParsed.value,
         slo_window_days: windowParsed.value,
         pii_columns: piiText.split(",").map((s) => s.trim()).filter(Boolean),
+        // Never echo suggestions back: omitted = the server keeps the fresh copy a
+        // re-profile may have written since this form loaded (#245).
+        pii_suggestions: undefined,
       });
     },
     onSuccess: () => {
@@ -302,16 +306,24 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
           )}
         </fieldset>
       </div>
-      <div className="card card-pad" style={{ background: "var(--card2)" }}>
-        <h3>How knowledge is used</h3>
-        <ul style={{ fontSize: 13, lineHeight: 1.8, paddingLeft: 18, margin: 0 }}>
-          <li><strong>Known issues</strong> → the AI proposes checks that catch recurrences.</li>
-          <li><strong>Freshness SLA</strong> → sets thresholds on generated freshness checks (severity becomes <em>error</em>).</li>
-          <li><strong>Importance</strong> → scales the severity of proposals.</li>
-          <li><strong>PII columns</strong> → values are redacted from every LLM prompt and tool result.</li>
-          <li><strong>Context & notes</strong> → grounds the root-cause analyst when it investigates failures.</li>
-          <li>Triage decisions (marking exceptions <em>expected</em> with notes) build up institutional memory alongside this page.</li>
-        </ul>
+      <div style={{ display: "grid", gap: 16 }}>
+        <PiiSuggestions
+          datasetId={datasetId}
+          suggestions={data?.pii_suggestions ?? []}
+          editable={editable}
+          blocked={dirty}
+        />
+        <div className="card card-pad" style={{ background: "var(--card2)" }}>
+          <h3>How knowledge is used</h3>
+          <ul style={{ fontSize: 13, lineHeight: 1.8, paddingLeft: 18, margin: 0 }}>
+            <li><strong>Known issues</strong> → the AI proposes checks that catch recurrences.</li>
+            <li><strong>Freshness SLA</strong> → sets thresholds on generated freshness checks (severity becomes <em>error</em>).</li>
+            <li><strong>Importance</strong> → scales the severity of proposals.</li>
+            <li><strong>PII columns</strong> → values are redacted from every LLM prompt and tool result.</li>
+            <li><strong>Context & notes</strong> → grounds the root-cause analyst when it investigates failures.</li>
+            <li>Triage decisions (marking exceptions <em>expected</em> with notes) build up institutional memory alongside this page.</li>
+          </ul>
+        </div>
       </div>
     </div>
   );
