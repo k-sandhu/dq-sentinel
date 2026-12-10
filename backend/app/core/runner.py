@@ -8,21 +8,23 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.connectors.sa import connector_for
 from app.core import incidents
 from app.core.check_types import CheckContext, CheckResult, run_check_type
 from app.core.events import record_event
+from app.core.thresholds import Thresholds, compute_status, resolve_thresholds, thresholds_for_check
 from app.models import Check, CheckRun, ExceptionEvent, ExceptionRecord, Profile, utcnow
 from app.observability import CHECK_RUN_SECONDS, CHECK_RUNS, EXCEPTIONS_RECORDED
 
 log = logging.getLogger(__name__)
 
 
-def _status_for(check: Check, result: CheckResult) -> str:
-    tolerance = int(check.params.get("tolerance", 0) or 0)
-    if result.violation_count <= tolerance:
-        return "pass"
-    return {"info": "warn", "warn": "warn", "error": "fail"}.get(check.severity, "fail")
+def _status_for(check: Check, result: CheckResult, threshold: Thresholds | None = None) -> str:
+    """The single pass/warn/fail boundary; band + ratio logic lives in core.thresholds (#199)."""
+    if threshold is None:
+        threshold = resolve_thresholds(check.params, None, get_settings())
+    return compute_status(result, threshold, check.severity)
 
 
 def exception_fingerprint(check_id: int, row: dict, pk_cols: list[str] | None) -> str:
@@ -212,10 +214,12 @@ def run_check(db: Session, check: Check, triggered_by: str = "manual") -> CheckR
             check_id=check.id,
         )
         result = run_check_type(ctx, check.check_type)
-        run.status = _status_for(check, result)
+        threshold = thresholds_for_check(db, check)
+        run.status = _status_for(check, result, threshold)
         run.violation_count = result.violation_count
         run.rows_evaluated = result.rows_evaluated
         metrics = dict(result.metrics)
+        metrics["effective_threshold"] = threshold.as_metrics(result)
         if result.detail:
             metrics["detail"] = result.detail
 

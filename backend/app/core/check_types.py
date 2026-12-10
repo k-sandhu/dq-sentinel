@@ -21,6 +21,7 @@ from app.connectors.sa import Connector, Sample
 from app.connectors.safety import guard_sql
 from app.core import ml
 from app.core.profiler import jsonable
+from app.core.thresholds import validate_threshold_params
 
 
 @dataclass
@@ -1749,6 +1750,24 @@ CHECK_TYPES: dict[str, CheckType] = {
 }
 
 
+# Shared pass/warn/fail threshold params (#199), declared on every check type so
+# they reach CheckTypeInfo / the UI and survive validate_check. Evaluated by
+# app.core.thresholds.compute_status.
+THRESHOLD_PARAM_SPECS: list[dict[str, Any]] = [
+    _p("tolerance", "number", False, None,
+       "Count mode: allow up to N violations before the check fails (same knob as fail_at)"),
+    {**_p("threshold_mode", "string", False, "count",
+          "count compares the violation count; ratio compares violations / rows evaluated"),
+     "options": ["count", "ratio"]},
+    _p("warn_at", "number", False, None,
+       "Violations above this warn instead of passing (must be <= fail_at; a 0-1 fraction in ratio mode)"),
+    _p("fail_at", "number", False, None,
+       "Violations above this fail (a 0-1 fraction in ratio mode; count mode defaults to tolerance)"),
+]
+for _ct in CHECK_TYPES.values():
+    _ct.params = [*_ct.params, *THRESHOLD_PARAM_SPECS]
+
+
 def validate_check(check_type: str, column_name: str | None, params: dict[str, Any]) -> dict[str, Any]:
     """Validate type/column/params at creation time. Returns normalized params."""
     ct = CHECK_TYPES.get(check_type)
@@ -1757,7 +1776,8 @@ def validate_check(check_type: str, column_name: str | None, params: dict[str, A
     if ct.needs_column and not column_name:
         raise ValueError(f"Check type '{check_type}' requires a column")
     known = {p["name"] for p in ct.params}
-    normalized = {k: v for k, v in (params or {}).items() if k in known or k == "tolerance"}
+    normalized = {k: v for k, v in (params or {}).items() if k in known}
+    normalized = validate_threshold_params(normalized)
     for p in ct.params:
         if p["required"] and normalized.get(p["name"]) in (None, "", []):
             raise ValueError(f"Check type '{check_type}' requires param '{p['name']}'")
