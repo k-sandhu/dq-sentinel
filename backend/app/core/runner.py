@@ -14,7 +14,13 @@ from app.core import incidents
 from app.core.check_types import CheckContext, CheckResult, run_check_type
 from app.core.events import record_event
 from app.core.snooze import lapse, snooze_expired
-from app.core.thresholds import Thresholds, compute_status, resolve_thresholds, thresholds_for_check
+from app.core.thresholds import (
+    SELF_JUDGED_TYPES,
+    Thresholds,
+    compute_status,
+    resolve_thresholds,
+    thresholds_for_check,
+)
 from app.models import Check, CheckRun, ExceptionEvent, ExceptionRecord, Profile, utcnow
 from app.observability import CHECK_RUN_SECONDS, CHECK_RUNS, EXCEPTIONS_RECORDED
 
@@ -24,7 +30,11 @@ log = logging.getLogger(__name__)
 def _status_for(check: Check, result: CheckResult, threshold: Thresholds | None = None) -> str:
     """The single pass/warn/fail boundary; band + ratio logic lives in core.thresholds (#199)."""
     if threshold is None:
-        threshold = resolve_thresholds(check.params, None, get_settings())
+        threshold = (
+            Thresholds()
+            if check.check_type in SELF_JUDGED_TYPES
+            else resolve_thresholds(check.params, None, get_settings())
+        )
     return compute_status(result, threshold, check.severity)
 
 

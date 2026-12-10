@@ -71,6 +71,13 @@ class Thresholds:
         }
 
 
+# Check types whose runner already applies its OWN warn/fail band to a measure
+# other than the violation count (recon: the cross-connection gap, #230). Their
+# warn_at/fail_at params mean something else, so the generic band never applies:
+# they get the neutral default (any violation row -> severity status).
+SELF_JUDGED_TYPES = frozenset({"recon_row_count", "recon_aggregate"})
+
+
 def compute_status(result: CheckResult, thresholds: Thresholds, severity: str) -> str:
     """Pure pass/warn/fail verdict. No DB, no I/O — shared by runner and preview."""
     basis = thresholds.basis(result)
@@ -151,6 +158,8 @@ def thresholds_for_check(db, check) -> Thresholds:
     from app.config import get_settings
     from app.models import DatasetMonitorPack
 
+    if check.check_type in SELF_JUDGED_TYPES:
+        return Thresholds()
     params = check.params or {}
     pack_config = None
     if not _has_threshold(params):

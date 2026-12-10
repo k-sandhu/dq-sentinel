@@ -21,7 +21,7 @@ from app.connectors.sa import Connector, Sample
 from app.connectors.safety import guard_sql
 from app.core import ml
 from app.core.profiler import jsonable
-from app.core.thresholds import validate_threshold_params
+from app.core.thresholds import SELF_JUDGED_TYPES, validate_threshold_params
 
 
 @dataclass
@@ -2146,7 +2146,13 @@ THRESHOLD_PARAM_SPECS: list[dict[str, Any]] = [
     _p("fail_at", "number", False, None,
        "Violations above this fail (a 0-1 fraction in ratio mode; count mode defaults to tolerance)"),
 ]
+_THRESHOLD_NAMES = {p["name"] for p in THRESHOLD_PARAM_SPECS}
 for _ct in CHECK_TYPES.values():
+    # Types that declare their own warn_at/fail_at (cross-connection recon, #230:
+    # thresholds on the *gap*, not on violations) judge themselves; the generic
+    # violation-count band must not shadow or re-interpret those params.
+    if _ct.key in SELF_JUDGED_TYPES:
+        continue
     _ct.params = [*_ct.params, *THRESHOLD_PARAM_SPECS]
 
 
@@ -2159,7 +2165,8 @@ def validate_check(check_type: str, column_name: str | None, params: dict[str, A
         raise ValueError(f"Check type '{check_type}' requires a column")
     known = {p["name"] for p in ct.params}
     normalized = {k: v for k, v in (params or {}).items() if k in known}
-    normalized = validate_threshold_params(normalized)
+    if check_type not in SELF_JUDGED_TYPES:
+        normalized = validate_threshold_params(normalized)
     for p in ct.params:
         if p["required"] and normalized.get(p["name"]) in (None, "", []):
             raise ValueError(f"Check type '{check_type}' requires param '{p['name']}'")
