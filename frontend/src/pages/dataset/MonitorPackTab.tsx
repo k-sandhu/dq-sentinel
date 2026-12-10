@@ -311,6 +311,7 @@ export default function MonitorPackTab({
     qc.invalidateQueries({ queryKey: ["monitor-evidence", datasetId] });
     qc.invalidateQueries({ queryKey: qk.checks.all });
     qc.invalidateQueries({ queryKey: qk.datasets.all });
+    qc.invalidateQueries({ queryKey: qk.knowledge.detail(datasetId) }); // PII suggestions refresh (#245)
   };
 
   const reconcile = useMutation({

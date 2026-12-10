@@ -78,6 +78,8 @@ export default function DatasetDetailPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: qk.profile.detail(datasetId) });
       qc.invalidateQueries({ queryKey: qk.datasets.all });
+      // Profiling refreshes PII suggestions on the knowledge row (#245).
+      qc.invalidateQueries({ queryKey: qk.knowledge.detail(datasetId) });
     },
   });
 
