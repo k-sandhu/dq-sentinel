@@ -40,11 +40,14 @@ def put_knowledge(
     db: Session = Depends(get_db),
     user: models.User = Depends(require_role("editor")),
 ):
+    # Knowledge carries maintenance windows that suppress notifications (#61):
+    # _editable_dataset requires editor on THIS connection, not just a global role.
     ds = _editable_dataset(db, user, dataset_id)
     k = ds.knowledge
     if k is None:
         k = models.TableKnowledge(dataset_id=dataset_id)
         db.add(k)
+    old_windows = list(k.maintenance_windows or [])
     data = body.model_dump()
     # Omitted suggestions mean "leave them": a stale knowledge form must not wipe
     # the suggestions a fresh profile computed (#245).
@@ -62,6 +65,12 @@ def put_knowledge(
         importance=k.importance,
         pii_columns_count=len(k.pii_columns or []),
     )
+    if old_windows != (k.maintenance_windows or []):
+        # Suppression must be auditable: "why didn't we get paged on the 14th?"
+        audit(
+            db, user, "knowledge.maintenance_windows", "dataset", dataset_id,
+            before=old_windows, after=k.maintenance_windows,
+        )
     # Turn a freshness SLA target into a tracked SLA (#102): the metadata was inert before.
     if k.freshness_sla_hours:
         sla_core.ensure_freshness_sla(db, dataset_id, user.id)

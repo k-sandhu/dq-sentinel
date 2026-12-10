@@ -176,6 +176,15 @@ const CheckRow = memo(function CheckRow({
           <Link to={`/checks/${c.id}`} className="row-title-link" onClick={(e) => e.stopPropagation()}>
             {c.name}
           </Link>
+          {c.flaky && (
+            <span
+              className="badge warn"
+              style={{ marginLeft: 6, fontSize: 10 }}
+              title="Status flipped ≥3 times in the last 10 runs — consider tuning before trusting alerts"
+            >
+              flaky
+            </span>
+          )}
         </div>
         <div style={{ fontSize: 11.5, color: "var(--text-light)" }}>
           {checkTypeLabel(c.check_type)}
