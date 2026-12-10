@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from app.api import (
     adhoc_dashboards,
@@ -30,8 +30,9 @@ from app.api import (
     status,
     tokens,
 )
+from app.api._bounds import reject_out_of_range_ints
 
-api_router = APIRouter()
+api_router = APIRouter(dependencies=[Depends(reject_out_of_range_ints)])
 api_router.include_router(auth.router)
 api_router.include_router(tokens.router)
 api_router.include_router(catalog.router)
