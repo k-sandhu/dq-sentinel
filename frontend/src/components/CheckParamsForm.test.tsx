@@ -404,3 +404,30 @@ describe("Advanced (raw JSON)", () => {
     expect(screen.getAllByRole("alert").some((n) => n.textContent === "Required")).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// structured (json) params — recon_aggregate's `aggregates` (#230)
+// ---------------------------------------------------------------------------
+
+describe("json params", () => {
+  const RECON_AGG: ParamSpec[] = [spec("aggregates", "json", { required: true, default: [] })];
+
+  it("emits parsed JSON when valid and flags invalid text without reformatting it", () => {
+    render(<Harness specs={RECON_AGG} />);
+    const box = screen.getByLabelText(/^aggregates/) as HTMLTextAreaElement;
+    expect(box.tagName).toBe("TEXTAREA");
+    fireEvent.change(box, { target: { value: '[{"column": "qty"' } });
+    expect(box.value).toBe('[{"column": "qty"'); // the analyst's text is kept as typed
+    expect(screen.getAllByRole("alert").some((n) => n.textContent === "Must be valid JSON")).toBe(true);
+    fireEvent.change(box, { target: { value: '[{"column": "qty", "agg": "sum", "tolerance_abs": 0}]' } });
+    expect(screen.queryAllByRole("alert").some((n) => n.textContent === "Must be valid JSON")).toBe(false);
+    expect(JSON.parse(preview()).aggregates).toEqual([{ column: "qty", agg: "sum", tolerance_abs: 0 }]);
+  });
+
+  it("renders an existing structured value as JSON, not [object Object]", () => {
+    render(<Harness specs={RECON_AGG} initial={{ aggregates: [{ column: "qty", agg: "sum", tolerance_pct: 1 }] }} />);
+    const box = screen.getByLabelText(/^aggregates/) as HTMLTextAreaElement;
+    expect(box.value).not.toContain("[object Object]");
+    expect(JSON.parse(box.value)).toEqual([{ column: "qty", agg: "sum", tolerance_pct: 1 }]);
+  });
+});
