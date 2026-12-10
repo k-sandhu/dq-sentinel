@@ -119,6 +119,45 @@ def _exact_temporal_max(prof: dict[str, Any], sample_max: Any) -> Any:
     return sample_max if pd.isna(ts) else jsonable(ts)
 
 
+_ROW_COUNT_KEY = object()  # sentinel key: cannot collide with a column name
+
+
+def _batched_column_aggregates(
+    connector: Connector, ref: str, columns_meta: list[dict[str, Any]]
+) -> dict[Any, tuple[int, int, Any, Any]] | None:
+    """Exact per-column population aggregates from a single guarded SELECT.
+
+    Returns ``{column_name: (non_null, distinct, min, max), _ROW_COUNT_KEY: (rows, ...)}``
+    or ``None`` when the combined statement fails, in which case the caller issues
+    the original per-column statements (whose MIN/MAX failures are tolerated
+    individually). Values are identical to the per-column statements: the same
+    aggregate over the same column, just evaluated in one pass.
+    """
+    names = [c["name"] for c in columns_meta]
+    if len(set(names)) != len(names):
+        return None  # ambiguous result mapping; keep the per-column path
+    parts = ["COUNT(*)"]
+    for col in columns_meta:
+        q = connector.quote(col["name"])
+        parts += [f"COUNT({q})", f"COUNT(DISTINCT {q})", f"MIN({q})", f"MAX({q})"]
+    try:
+        res = connector.run_select(f"SELECT {', '.join(parts)} FROM {ref}")
+    except Exception:  # noqa: BLE001 - fall back to the per-column statements
+        return None
+    if not res.rows:
+        return None
+    row = res.rows[0]
+    out: dict[Any, tuple[int, int, Any, Any]] = {
+        _ROW_COUNT_KEY: (int(row[0] or 0), 0, None, None)
+    }
+    for i, name in enumerate(names):
+        base = 1 + 4 * i
+        out[name] = (
+            int(row[base] or 0), int(row[base + 1] or 0), row[base + 2], row[base + 3]
+        )
+    return out
+
+
 def profile_dataset(
     connector: Connector,
     table: str,
@@ -127,8 +166,16 @@ def profile_dataset(
     top_k: int = 10,
 ) -> dict[str, Any]:
     ref = connector.table_ref(table, schema)
-    row_count = connector.row_count(table, schema)
     columns_meta = connector.get_columns(table, schema)
+    # Row count + every column's exact COUNT / COUNT(DISTINCT) / MIN / MAX in ONE
+    # table scan instead of 1 + 4 per column (a 20-column table was 81 round trips
+    # and 81 scans). Falls back to the per-column statements if the source rejects
+    # the combined query (e.g. MIN/MAX on a type it cannot order).
+    batched = _batched_column_aggregates(connector, ref, columns_meta)
+    if batched is not None:
+        row_count = batched.pop(_ROW_COUNT_KEY)[0]
+    else:
+        row_count = connector.row_count(table, schema)
 
     # A representative sample, not the first `sample_rows` rows: the physical head of a
     # large table is one clustered slice (usually the oldest), and mean/stddev/
@@ -148,8 +195,11 @@ def profile_dataset(
         series = df[name] if name in df.columns else pd.Series(dtype=object)
         kind = classify_dtype(dtype, series)
 
-        non_null = int(connector.scalar(f"SELECT COUNT({q}) FROM {ref}") or 0)
-        distinct = int(connector.scalar(f"SELECT COUNT(DISTINCT {q}) FROM {ref}") or 0)
+        if batched is not None:
+            non_null, distinct, bmin, bmax = batched[name]
+        else:
+            non_null = int(connector.scalar(f"SELECT COUNT({q}) FROM {ref}") or 0)
+            distinct = int(connector.scalar(f"SELECT COUNT(DISTINCT {q}) FROM {ref}") or 0)
         null_count = row_count - non_null
 
         prof: dict[str, Any] = {
@@ -167,11 +217,14 @@ def profile_dataset(
         }
 
         if non_null:
-            try:
-                prof["min"] = jsonable(connector.scalar(f"SELECT MIN({q}) FROM {ref}"))
-                prof["max"] = jsonable(connector.scalar(f"SELECT MAX({q}) FROM {ref}"))
-            except Exception:
-                prof["min"] = prof["max"] = None
+            if batched is not None:
+                prof["min"], prof["max"] = jsonable(bmin), jsonable(bmax)
+            else:
+                try:
+                    prof["min"] = jsonable(connector.scalar(f"SELECT MIN({q}) FROM {ref}"))
+                    prof["max"] = jsonable(connector.scalar(f"SELECT MAX({q}) FROM {ref}"))
+                except Exception:
+                    prof["min"] = prof["max"] = None
 
         s = series.dropna()
         if kind == "numeric" and len(s):
