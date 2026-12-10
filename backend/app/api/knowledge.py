@@ -1,22 +1,20 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app import models, schemas
 from app.core import sla as sla_core
 from app.core.audit import audit
 from app.db import get_db
-from app.security import get_current_user, require_role
+from app.security import assert_connection_role, assert_dataset_visible, get_current_user, require_role
 
 router = APIRouter(prefix="/datasets/{dataset_id}/knowledge", tags=["knowledge"])
 
 
 @router.get("", response_model=schemas.KnowledgeOut)
 def get_knowledge(
-    dataset_id: int, db: Session = Depends(get_db), _: models.User = Depends(get_current_user)
+    dataset_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)
 ):
-    ds = db.get(models.Dataset, dataset_id)
-    if ds is None:
-        raise HTTPException(404, "Dataset not found")
+    ds = assert_dataset_visible(db, user, dataset_id)  # 404 for missing AND ungranted (#72)
     k = ds.knowledge
     if k is None:
         return schemas.KnowledgeOut(dataset_id=dataset_id)
@@ -30,9 +28,8 @@ def put_knowledge(
     db: Session = Depends(get_db),
     user: models.User = Depends(require_role("editor")),
 ):
-    ds = db.get(models.Dataset, dataset_id)
-    if ds is None:
-        raise HTTPException(404, "Dataset not found")
+    ds = assert_dataset_visible(db, user, dataset_id)
+    assert_connection_role(db, user, ds.connection_id, "editor")  # editor ON this connection (#159)
     k = ds.knowledge
     if k is None:
         k = models.TableKnowledge(dataset_id=dataset_id)

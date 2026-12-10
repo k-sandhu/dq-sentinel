@@ -6,7 +6,13 @@ from sqlalchemy.orm import Session
 from app import models, schemas
 from app.core import sla as sla_core
 from app.db import get_db
-from app.security import get_current_user, require_role
+from app.security import (
+    assert_connection_role,
+    connection_role,
+    get_current_user,
+    require_role,
+    visible_connection_ids,
+)
 
 router = APIRouter(prefix="/sla", tags=["sla"])
 
@@ -42,20 +48,50 @@ def _sla_out(db: Session, sla: models.SLADefinition) -> schemas.SLAOut:
     )
 
 
-def _validate_scope(db: Session, scope: str, scope_id: int) -> None:
-    if scope == "dataset" and db.get(models.Dataset, scope_id) is None:
-        raise HTTPException(404, "Dataset not found")
-    if scope == "check" and db.get(models.Check, scope_id) is None:
-        raise HTTPException(404, "Check not found")
+def _scope_connection_id(db: Session, scope: str, scope_id: int) -> int | None:
+    """Connection that owns an SLA's target, or None when the target is gone."""
+    if scope == "check":
+        chk = db.get(models.Check, scope_id)
+        if chk is None:
+            return None
+        scope_id = chk.dataset_id
+    ds = db.get(models.Dataset, scope_id)
+    return ds.connection_id if ds is not None else None
+
+
+def _visible(db: Session, sla: models.SLADefinition, vis: set[int] | None) -> bool:
+    # An SLA reveals its target's name and reliability, so it is scoped exactly
+    # like the dataset it measures (#72). Orphaned SLAs: unrestricted users only.
+    return vis is None or _scope_connection_id(db, sla.scope, sla.scope_id) in vis
+
+
+def _get_sla(db: Session, user: models.User, sla_id: int, min_role: str | None = None) -> models.SLADefinition:
+    """404 for missing AND invisible (same body); 403 only when visible but under-privileged."""
+    sla = db.get(models.SLADefinition, sla_id)
+    if sla is None or not _visible(db, sla, visible_connection_ids(db, user)):
+        raise HTTPException(404, "SLA not found")
+    if min_role is not None:
+        conn_id = _scope_connection_id(db, sla.scope, sla.scope_id)
+        if conn_id is not None:
+            assert_connection_role(db, user, conn_id, min_role)
+    return sla
+
+
+def _validate_scope(db: Session, user: models.User, scope: str, scope_id: int) -> None:
+    conn_id = _scope_connection_id(db, scope, scope_id)
+    if conn_id is None or connection_role(db, user, conn_id) is None:  # missing == invisible
+        raise HTTPException(404, "Check not found" if scope == "check" else "Dataset not found")
+    assert_connection_role(db, user, conn_id, "editor")
 
 
 @router.get("", response_model=list[schemas.SLAOut])
 def list_slas(
     dataset_id: int | None = None,
     db: Session = Depends(get_db),
-    _: models.User = Depends(get_current_user),
+    user: models.User = Depends(get_current_user),
 ):
-    slas = db.query(models.SLADefinition).order_by(models.SLADefinition.id).all()
+    vis = visible_connection_ids(db, user)
+    slas = [s for s in db.query(models.SLADefinition).order_by(models.SLADefinition.id).all() if _visible(db, s, vis)]
     out = [_sla_out(db, s) for s in slas]
     if dataset_id is not None:
         out = [o for o in out if o.dataset_id == dataset_id]
@@ -68,7 +104,7 @@ def create_sla(
     db: Session = Depends(get_db),
     user: models.User = Depends(require_role("editor")),
 ):
-    _validate_scope(db, body.scope, body.scope_id)
+    _validate_scope(db, user, body.scope, body.scope_id)
     sla = sla_core.create_sla_definition(
         db, user,
         name=body.name,
@@ -86,8 +122,13 @@ def create_sla(
 
 # NOTE: declared before /{sla_id} so "reliability" isn't matched as an id.
 @router.get("/reliability", response_model=schemas.ReliabilityOut)
-def reliability(db: Session = Depends(get_db), _: models.User = Depends(get_current_user)):
-    rows = [_sla_out(db, s) for s in db.query(models.SLADefinition).order_by(models.SLADefinition.id).all()]
+def reliability(db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    vis = visible_connection_ids(db, user)
+    rows = [
+        _sla_out(db, s)
+        for s in db.query(models.SLADefinition).order_by(models.SLADefinition.id).all()
+        if _visible(db, s, vis)
+    ]
     breached = sum(1 for r in rows if r.latest and r.latest.breached)
     # worst first: breached SLAs, then by error budget consumed
     rows.sort(key=lambda r: (not (r.latest and r.latest.breached), -(r.latest.budget_consumed if r.latest else 0.0)))
@@ -95,10 +136,8 @@ def reliability(db: Session = Depends(get_db), _: models.User = Depends(get_curr
 
 
 @router.get("/{sla_id}", response_model=schemas.SLADetailOut)
-def get_sla(sla_id: int, db: Session = Depends(get_db), _: models.User = Depends(get_current_user)):
-    sla = db.get(models.SLADefinition, sla_id)
-    if sla is None:
-        raise HTTPException(404, "SLA not found")
+def get_sla(sla_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    sla = _get_sla(db, user, sla_id)
     base = _sla_out(db, sla)
     evals = (
         db.query(models.SLAEvaluation)
@@ -119,11 +158,9 @@ def update_sla(
     sla_id: int,
     body: schemas.SLAUpdate,
     db: Session = Depends(get_db),
-    _: models.User = Depends(require_role("editor")),
+    user: models.User = Depends(require_role("editor")),
 ):
-    sla = db.get(models.SLADefinition, sla_id)
-    if sla is None:
-        raise HTTPException(404, "SLA not found")
+    sla = _get_sla(db, user, sla_id, "editor")
     for field, value in body.model_dump(exclude_unset=True).items():
         setattr(sla, field, value)
     db.flush()
@@ -137,11 +174,9 @@ def update_sla(
 def evaluate_now(
     sla_id: int,
     db: Session = Depends(get_db),
-    _: models.User = Depends(require_role("editor")),
+    user: models.User = Depends(require_role("editor")),
 ):
-    sla = db.get(models.SLADefinition, sla_id)
-    if sla is None:
-        raise HTTPException(404, "SLA not found")
+    sla = _get_sla(db, user, sla_id, "editor")
     sla_core.evaluate_sla(db, sla)
     db.commit()
     return _sla_out(db, sla)
@@ -151,10 +186,8 @@ def evaluate_now(
 def delete_sla(
     sla_id: int,
     db: Session = Depends(get_db),
-    _: models.User = Depends(require_role("editor")),
+    user: models.User = Depends(require_role("editor")),
 ):
-    sla = db.get(models.SLADefinition, sla_id)
-    if sla is None:
-        raise HTTPException(404, "SLA not found")
+    sla = _get_sla(db, user, sla_id, "editor")
     db.delete(sla)  # cascade deletes evaluations
     db.commit()

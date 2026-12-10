@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 
@@ -148,7 +148,7 @@ def get_columns(
 @router.get("/{dataset_id}/preview", response_model=schemas.PreviewOut)
 def preview(
     dataset_id: int,
-    limit: int = 50,
+    limit: int = Query(50, ge=1),  # negative LIMIT used to reach the source -> 500
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):

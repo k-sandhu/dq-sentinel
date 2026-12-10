@@ -14,12 +14,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app import models, schemas
+from app.api._bounds import reject_out_of_range_ints
 from app.connectors.sa import connector_for
 from app.core.lineage import build_lineage, column_subgraph, node_id_for, subgraph, table_key
 from app.db import get_db
 from app.security import assert_connection_visible, assert_dataset_visible, get_current_user
 
-router = APIRouter(tags=["lineage"])
+router = APIRouter(tags=["lineage"], dependencies=[Depends(reject_out_of_range_ints)])
 
 
 def _get_dataset(db: Session, dataset_id: int, user: models.User) -> models.Dataset:
