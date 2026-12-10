@@ -158,7 +158,7 @@ def thresholds_for_check(db, check) -> Thresholds:
     from app.config import get_settings
     from app.models import DatasetMonitorPack
 
-    if check.check_type in SELF_JUDGED_TYPES:
+    if getattr(check, "check_type", None) in SELF_JUDGED_TYPES:
         return Thresholds()
     params = check.params or {}
     pack_config = None

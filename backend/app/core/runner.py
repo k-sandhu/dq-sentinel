@@ -32,7 +32,7 @@ def _status_for(check: Check, result: CheckResult, threshold: Thresholds | None 
     if threshold is None:
         threshold = (
             Thresholds()
-            if check.check_type in SELF_JUDGED_TYPES
+            if getattr(check, "check_type", None) in SELF_JUDGED_TYPES
             else resolve_thresholds(check.params, None, get_settings())
         )
     return compute_status(result, threshold, check.severity)

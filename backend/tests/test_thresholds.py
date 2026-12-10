@@ -120,9 +120,29 @@ def test_precedence_check_then_pack_then_settings():
 
 
 def test_threshold_params_are_declared_on_every_check_type():
+    from app.core.thresholds import SELF_JUDGED_TYPES
+
     for ct in CHECK_TYPES.values():
-        names = {p["name"] for p in ct.params}
-        assert {"tolerance", "threshold_mode", "warn_at", "fail_at"} <= names, ct.key
+        names = [p["name"] for p in ct.params]
+        if ct.key in SELF_JUDGED_TYPES:
+            # Recon (#230) owns gap-based warn_at/fail_at/threshold_mode; the generic
+            # band must not be appended on top (duplicate names, different meaning).
+            assert len(names) == len(set(names)), ct.key
+            continue
+        assert {"tolerance", "threshold_mode", "warn_at", "fail_at"} <= set(names), ct.key
+
+
+def test_self_judged_recon_types_get_the_neutral_band():
+    """A recon gap above its own fail_at must stay a failure: the generic band is
+    never resolved from recon's gap thresholds (integration bug #230 x #199)."""
+    from types import SimpleNamespace
+
+    from app.core.thresholds import SELF_JUDGED_TYPES, thresholds_for_check
+
+    for key in SELF_JUDGED_TYPES:
+        chk = SimpleNamespace(check_type=key, params={"warn_at": 5, "fail_at": 10}, dataset_id=-1)
+        band = thresholds_for_check(None, chk)
+        assert band.warn_at is None and band.fail_at == 0
 
 
 def test_validate_check_keeps_and_normalizes_threshold_params():
