@@ -371,7 +371,12 @@ def latest_statuses(
     """Latest check run statuses, optionally reconstructed at a historical point."""
     if not check_ids:
         return {}
-    query = db.query(models.CheckRun).filter(models.CheckRun.check_id.in_(check_ids))
+    # Two columns, not whole CheckRun entities: this walks every run of every
+    # active check, and hydrating ORM rows (JSON metrics included) dominated the
+    # scorecard endpoints at enterprise volume (perf pass 1).
+    query = db.query(models.CheckRun.check_id, models.CheckRun.status).filter(
+        models.CheckRun.check_id.in_(check_ids)
+    )
     if as_of is not None:
         query = query.filter(models.CheckRun.started_at <= as_of)
     rows = query.order_by(

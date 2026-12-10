@@ -2,7 +2,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import case, func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app import models, schemas
 from app.api.serialize import check_out, dataset_out, runs_out
@@ -102,17 +102,28 @@ def summary(db: Session = Depends(get_db), user: models.User = Depends(get_curre
         .all()
     )
 
-    worst = (
+    open_count = func.count(models.ExceptionRecord.id)
+    worst_rows = (
         by_conn(
-            db.query(models.Dataset)
+            db.query(models.Dataset, open_count)
             .join(models.ExceptionRecord, models.ExceptionRecord.dataset_id == models.Dataset.id)
             .filter(models.ExceptionRecord.status == "open")
         )
+        .options(
+            selectinload(models.Dataset.checks),
+            selectinload(models.Dataset.knowledge),
+            selectinload(models.Dataset.connection),
+        )
         .group_by(models.Dataset.id)
-        .order_by(func.count(models.ExceptionRecord.id).desc())
+        .order_by(open_count.desc())
         .limit(5)
         .all()
     )
+    # The ranking aggregate IS each dataset's open-exception count, so reuse it
+    # instead of a COUNT per row; relationships are selectin-loaded (perf: the
+    # five cards used to cost ~4 lazy queries each).
+    worst = [d for d, _ in worst_rows]
+    worst_counts = {d.id: int(c) for d, c in worst_rows}
 
     return schemas.DashboardOut(
         datasets=datasets,
@@ -126,7 +137,7 @@ def summary(db: Session = Depends(get_db), user: models.User = Depends(get_curre
         trend=trend,
         recent_runs=runs_out(db, recent),
         worst_datasets=scorecards.annotate_monitoring(
-            db, [dataset_out(db, d) for d in worst], worst
+            db, [dataset_out(db, d, open_exceptions=worst_counts[d.id]) for d in worst], worst
         ),
     )
 
@@ -182,6 +193,7 @@ def console(db: Session = Depends(get_db), user: models.User = Depends(get_curre
             ),
             models.Check.dataset_id,
         )
+        .options(joinedload(models.Check.dataset))  # check_out reads dataset name
         .order_by(severity_order, models.Check.last_run_at.desc())
         .limit(8)
         .all()

@@ -132,3 +132,137 @@ def test_check_detail_endpoint(client, perf_seeded):
     assert one.json()["dataset_name"]
     missing = client.get("/api/v1/checks/99999999", headers=h)
     assert missing.status_code == 404
+
+
+# ---- perf pass 1: incidents / SLA / checks list / dashboard budgets ----------
+
+
+@pytest.fixture(scope="module")
+def fanout_seeded(client, perf_seeded, unique_name):
+    """Many DISTINCT datasets/checks so identity-map dedupe can't hide an N+1:
+    10 datasets x 1 check each, one incident per check, one check-scoped SLA per
+    check with two evaluations (only the newest must surface as `latest`)."""
+    from app.models import Check, CheckRun, Dataset, Incident, SLADefinition, SLAEvaluation
+
+    token = unique_name("fanout").replace("-", "_")
+    factory = session_factory()
+    with factory() as db:
+        conn_id = db.get(Dataset, perf_seeded["dataset_id"]).connection_id
+        datasets = [
+            Dataset(connection_id=conn_id, table_name=f"{token}_t{i}", display_name=f"{token} T{i}")
+            for i in range(10)
+        ]
+        db.add_all(datasets)
+        db.flush()
+        checks = [
+            Check(dataset_id=d.id, name=f"{token} check {i}", check_type="not_null",
+                  column_name="email", status="active")
+            for i, d in enumerate(datasets)
+        ]
+        db.add_all(checks)
+        db.flush()
+        db.add_all([
+            Incident(dataset_id=c.dataset_id, check_id=c.id, dedupe_key=f"{token}-{c.id}",
+                     title=f"{token} incident {c.id}", severity="error", status="open")
+            for c in checks
+        ])
+        slas = [
+            SLADefinition(name=f"{token} sla {c.id}", scope="check", scope_id=c.id)
+            for c in checks
+        ]
+        db.add_all(slas)
+        db.flush()
+        for s in slas:
+            db.add(SLAEvaluation(sla_id=s.id, attainment=0.5, breached=True))
+            db.flush()  # distinct, increasing ids: the second row is the latest
+            db.add(SLAEvaluation(sla_id=s.id, attainment=0.97, breached=False))
+        # Open exceptions on 5 more datasets so the dashboard's five "worst
+        # dataset" cards are all populated (each used to cost ~4 lazy queries).
+        for i, c in enumerate(checks[:5]):
+            run = CheckRun(check_id=c.id, dataset_id=c.dataset_id, status="fail")
+            db.add(run)
+            db.flush()
+            db.add_all([
+                ExceptionRecord(dataset_id=c.dataset_id, check_id=c.id, run_id=run.id,
+                                fingerprint=f"{token}-{c.id}-{k}", reason="fanout", row_data={},
+                                status="open", first_seen_at=utcnow(), last_seen_at=utcnow())
+                for k in range(i + 1)
+            ])
+        db.commit()
+        return {
+            "token": token,
+            "dataset_ids": [d.id for d in datasets],
+            "check_names": {c.id: c.name for c in checks},
+            "ds_names": {d.id: d.display_name for d in datasets},
+            "sla_ids": [s.id for s in slas],
+        }
+
+
+def test_incidents_list_query_budget(client, perf_seeded, fanout_seeded):
+    h = perf_seeded["h"]
+    with count_statements() as counter:
+        resp = client.get("/api/v1/incidents?limit=200", headers=h)
+    assert resp.status_code == 200
+    mine = [i for i in resp.json() if i["dataset_id"] in fanout_seeded["dataset_ids"]]
+    assert len(mine) == 10
+    # Batched names must equal what the per-row path produced.
+    for inc in mine:
+        assert inc["check_name"] == fanout_seeded["check_names"][inc["check_id"]]
+        assert inc["dataset_name"] == fanout_seeded["ds_names"][inc["dataset_id"]]
+    # Pre-batching: one dataset + one check fetch per distinct id (20+ here).
+    assert counter["n"] <= 8, f"/incidents issued {counter['n']} queries for one page"
+
+
+@pytest.mark.parametrize("path", ["/api/v1/sla", "/api/v1/sla/reliability"])
+def test_sla_list_query_budget(client, perf_seeded, fanout_seeded, path):
+    h = perf_seeded["h"]
+    with count_statements() as counter:
+        resp = client.get(path, headers=h)
+    assert resp.status_code == 200
+    body = resp.json()
+    rows = body["slas"] if isinstance(body, dict) else body
+    mine = {r["id"]: r for r in rows if r["id"] in fanout_seeded["sla_ids"]}
+    assert len(mine) == 10
+    for r in mine.values():
+        assert r["scope_label"] == fanout_seeded["check_names"][r["scope_id"]]
+        assert r["dataset_id"] in fanout_seeded["dataset_ids"]
+        # latest = highest-id evaluation, not the first one written.
+        assert r["latest"] is not None and r["latest"]["attainment"] == pytest.approx(0.97)
+    # Pre-batching: a scope lookup + latest-evaluation query per SLA (20+ here).
+    assert counter["n"] <= 8, f"{path} issued {counter['n']} queries"
+
+
+def test_checks_list_query_budget(client, perf_seeded, fanout_seeded):
+    h = perf_seeded["h"]
+    with count_statements() as counter:
+        resp = client.get(f"/api/v1/checks?q={fanout_seeded['token']}", headers=h)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body) == 10
+    assert {c["dataset_name"] for c in body} == {f"{fanout_seeded['token']}_t{i}" for i in range(10)}
+    # Pre-batching: one lazy dataset load per distinct dataset (10 here).
+    assert counter["n"] <= 6, f"/checks issued {counter['n']} queries"
+
+
+def test_dashboard_query_budget(client, perf_seeded, fanout_seeded):
+    h = perf_seeded["h"]
+    with count_statements() as counter:
+        resp = client.get("/api/v1/dashboard", headers=h)
+    assert resp.status_code == 200
+    worst = resp.json()["worst_datasets"]
+    assert len(worst) == 5, "six seeded datasets have open exceptions -> five cards"
+    # The cards reuse the ranking aggregate as open_exceptions: still ranked, and
+    # each equals a direct open count for that dataset.
+    ranked = [w["open_exceptions"] for w in worst]
+    assert ranked == sorted(ranked, reverse=True) and ranked[0] > 0
+    with session_factory()() as db:
+        for w in worst:
+            direct = (
+                db.query(ExceptionRecord)
+                .filter(ExceptionRecord.dataset_id == w["id"], ExceptionRecord.status == "open")
+                .count()
+            )
+            assert w["open_exceptions"] == direct
+    # Pre-batching: ~4 lazy queries per worst-dataset card on top of the counts
+    # (~35 total); batched it is the fixed counts + 3 selectin loads.
+    assert counter["n"] <= 20, f"/dashboard issued {counter['n']} queries"

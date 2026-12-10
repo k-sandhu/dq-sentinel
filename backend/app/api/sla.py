@@ -1,6 +1,7 @@
 """SLA definitions + reliability rollups (issue #102)."""
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models, schemas
@@ -23,9 +24,19 @@ def _scope_label(db: Session, sla: models.SLADefinition) -> tuple[str, int | Non
     return (ds.display_name or ds.table_name), ds.id
 
 
-def _sla_out(db: Session, sla: models.SLADefinition) -> schemas.SLAOut:
-    label, dataset_id = _scope_label(db, sla)
-    latest = sla_core.latest_evaluation(db, sla.id)
+def _sla_out(
+    db: Session,
+    sla: models.SLADefinition,
+    scope: tuple[str, int | None] | None = None,
+    latest: models.SLAEvaluation | None = None,
+    *,
+    prefetched: bool = False,
+) -> schemas.SLAOut:
+    """Pass ``scope``/``latest`` with ``prefetched=True`` when serializing a list
+    (see ``_sla_outs``) so a page costs a constant number of queries."""
+    label, dataset_id = scope if scope is not None else _scope_label(db, sla)
+    if not prefetched:
+        latest = sla_core.latest_evaluation(db, sla.id)
     return schemas.SLAOut(
         id=sla.id,
         name=sla.name,
@@ -42,6 +53,46 @@ def _sla_out(db: Session, sla: models.SLADefinition) -> schemas.SLAOut:
     )
 
 
+def _sla_outs(db: Session, slas: list[models.SLADefinition]) -> list[schemas.SLAOut]:
+    """Batch twin of ``_sla_out``: scope labels and each SLA's latest evaluation
+    come from three bounded queries instead of two lookups per SLA (perf)."""
+    if not slas:
+        return []
+    check_ids = {s.scope_id for s in slas if s.scope == "check"}
+    ds_ids = {s.scope_id for s in slas if s.scope != "check"}
+    checks = {
+        cid: (name, did)
+        for cid, name, did in db.query(models.Check.id, models.Check.name, models.Check.dataset_id)
+        .filter(models.Check.id.in_(check_ids))
+    } if check_ids else {}
+    datasets = {
+        did: display or table
+        for did, display, table in db.query(
+            models.Dataset.id, models.Dataset.display_name, models.Dataset.table_name
+        ).filter(models.Dataset.id.in_(ds_ids))
+    } if ds_ids else {}
+    # Latest evaluation per SLA = the highest id (same rule as latest_evaluation).
+    latest_ids = (
+        db.query(func.max(models.SLAEvaluation.id))
+        .filter(models.SLAEvaluation.sla_id.in_([s.id for s in slas]))
+        .group_by(models.SLAEvaluation.sla_id)
+    )
+    latest = {
+        e.sla_id: e
+        for e in db.query(models.SLAEvaluation).filter(models.SLAEvaluation.id.in_(latest_ids))
+    }
+    out = []
+    for s in slas:
+        if s.scope == "check":
+            hit = checks.get(s.scope_id)
+            scope = (hit[0], hit[1]) if hit else (f"check {s.scope_id} (deleted)", None)
+        else:
+            name = datasets.get(s.scope_id)
+            scope = (name, s.scope_id) if name is not None else (f"dataset {s.scope_id} (deleted)", None)
+        out.append(_sla_out(db, s, scope, latest.get(s.id), prefetched=True))
+    return out
+
+
 def _validate_scope(db: Session, scope: str, scope_id: int) -> None:
     if scope == "dataset" and db.get(models.Dataset, scope_id) is None:
         raise HTTPException(404, "Dataset not found")
@@ -56,7 +107,7 @@ def list_slas(
     _: models.User = Depends(get_current_user),
 ):
     slas = db.query(models.SLADefinition).order_by(models.SLADefinition.id).all()
-    out = [_sla_out(db, s) for s in slas]
+    out = _sla_outs(db, slas)
     if dataset_id is not None:
         out = [o for o in out if o.dataset_id == dataset_id]
     return out
@@ -87,7 +138,7 @@ def create_sla(
 # NOTE: declared before /{sla_id} so "reliability" isn't matched as an id.
 @router.get("/reliability", response_model=schemas.ReliabilityOut)
 def reliability(db: Session = Depends(get_db), _: models.User = Depends(get_current_user)):
-    rows = [_sla_out(db, s) for s in db.query(models.SLADefinition).order_by(models.SLADefinition.id).all()]
+    rows = _sla_outs(db, db.query(models.SLADefinition).order_by(models.SLADefinition.id).all())
     breached = sum(1 for r in rows if r.latest and r.latest.breached)
     # worst first: breached SLAs, then by error budget consumed
     rows.sort(key=lambda r: (not (r.latest and r.latest.breached), -(r.latest.budget_consumed if r.latest else 0.0)))
