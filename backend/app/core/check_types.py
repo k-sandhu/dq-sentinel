@@ -81,9 +81,12 @@ def _sample_where(ctx: CheckContext, where: str, params: dict[str, Any] | None =
     # Violation count and table total from ONE scan: `CASE WHEN p THEN 1` counts
     # exactly the rows `WHERE p` keeps (TRUE only; FALSE/UNKNOWN fall to ELSE 0),
     # so this matches the former COUNT(*) ... WHERE p + separate COUNT(*) pair.
+    # No select-list aliases (results are read by position): ClickHouse resolves an
+    # alias ahead of a same-named column anywhere in the query, so `AS total` made
+    # a check on a column named "total" aggregate over COUNT(*) itself.
     agg = ctx.connector.run_select(
-        f"SELECT COUNT(*) AS total, "
-        f"COALESCE(SUM(CASE WHEN {where} THEN 1 ELSE 0 END), 0) AS violations "
+        f"SELECT COUNT(*), "
+        f"COALESCE(SUM(CASE WHEN {where} THEN 1 ELSE 0 END), 0) "
         f"FROM {ctx.ref}",
         params,
     )
