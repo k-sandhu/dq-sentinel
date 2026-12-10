@@ -40,6 +40,9 @@ SEVERITY_ORDER = case(
 )
 
 
+_UNSET = object()
+
+
 def _filtered(
     db: Session,
     *,
@@ -54,6 +57,7 @@ def _filtered(
     seen_since: datetime | None = None,
     q: str | None = None,
     current_user: models.User | None = None,
+    visible_ds=_UNSET,
 ) -> SAQuery:
     """Shared filter construction for list / facets / export (#57).
 
@@ -102,8 +106,11 @@ def _filtered(
         )
     # Connection-grant scoping (#159): restrict to exceptions on datasets whose
     # connection the caller may see. None -> unrestricted (admin / zero-grant).
+    # ``visible_ds`` lets a caller issuing several filtered queries resolve the
+    # grant subquery once (perf); omitted -> computed here.
     if current_user is not None:
-        visible_ds = visible_dataset_ids(db, current_user)
+        if visible_ds is _UNSET:
+            visible_ds = visible_dataset_ids(db, current_user)
         if visible_ds is not None:
             query = query.filter(models.ExceptionRecord.dataset_id.in_(visible_ds))
     return query
@@ -169,7 +176,9 @@ def list_exceptions(
     if lapse_expired(db, utcnow()):
         db.commit()
     query = _filtered(db, current_user=user, **filters)
-    total = query.count()
+    # Plain COUNT over the filtered join instead of Query.count()'s
+    # SELECT count(*) FROM (SELECT <every column> ...) wrapper (perf pass 2).
+    total = query.with_entities(func.count(models.ExceptionRecord.id)).scalar() or 0
     limit = min(max(limit, 1), 500)
     excs = _apply_sort(query, sort).offset(offset).limit(limit).all()
     refs = ExceptionRefs(db, excs)  # 3 batched lookups instead of up to 4 per row (perf)
@@ -188,24 +197,61 @@ def exception_facets(
     dimension (standard faceted search) but comes from the SAME filter snapshot as
     the list total — mismatched chip/table counts erode daily-user trust (#57)."""
 
-    def grouped(column, *, drop: str) -> dict:
-        f = {**filters, drop: None}
-        rows = (
-            _filtered(db, current_user=user, **f)
-            .with_entities(column, func.count(models.ExceptionRecord.id))
-            .group_by(column)
-            .all()
-        )
-        return {str(k): int(v) for k, v in rows if k is not None}
+    # Grant visibility is resolved ONCE and reused by both queries below.
+    visible = visible_dataset_ids(db, user)
 
-    status = grouped(models.ExceptionRecord.status, drop="status")
-    severity = grouped(models.Check.severity, drop="severity")
-    check_type = grouped(models.Check.check_type, drop="check_type")
+    # status / severity / check_type facets + total from ONE grouped query (perf
+    # pass 2: was four scans + a COUNT(*) subquery). The base filter drops all
+    # three faceted dimensions; each facet then re-applies the OTHER two in
+    # Python over the (status, severity, check_type) cube — a few hundred rows
+    # at most — so every facet still excludes only its OWN dimension, and the
+    # total (all three applied) is exactly the list endpoint's COUNT. Python
+    # matching mirrors the SQL: IN/== on exact strings, NULL never matches.
+    status_f, severity_f, type_f = filters["status"], filters["severity"], filters["check_type"]
+    cube = (
+        _filtered(
+            db,
+            current_user=user,
+            visible_ds=visible,
+            **{**filters, "status": None, "severity": None, "check_type": None},
+        )
+        .with_entities(
+            models.ExceptionRecord.status,
+            models.Check.severity,
+            models.Check.check_type,
+            func.count(models.ExceptionRecord.id),
+        )
+        .group_by(models.ExceptionRecord.status, models.Check.severity, models.Check.check_type)
+        .all()
+    )
+
+    def keep(value, wanted, *, multi: bool) -> bool:
+        if not wanted:  # same truthiness test as _filtered: empty == unfiltered
+            return True
+        return value is not None and (value in wanted if multi else value == wanted)
+
+    status: dict[str, int] = {}
+    severity: dict[str, int] = {}
+    check_type: dict[str, int] = {}
+    total = 0
+    for st, sev, ctype, n in cube:
+        n = int(n)
+        st_ok = keep(st, status_f, multi=True)
+        sev_ok = keep(sev, severity_f, multi=True)
+        type_ok = keep(ctype, type_f, multi=False)
+        if sev_ok and type_ok and st is not None:
+            status[str(st)] = status.get(str(st), 0) + n
+        if st_ok and type_ok and sev is not None:
+            severity[str(sev)] = severity.get(str(sev), 0) + n
+        if st_ok and sev_ok and ctype is not None:
+            check_type[str(ctype)] = check_type.get(str(ctype), 0) + n
+        if st_ok and sev_ok and type_ok:
+            total += n
 
     # Datasets facet: count by dataset, top 20 by count. (No own-dimension to
     # drop here — dataset filtering is by id and rarely multi-select in v1.)
     ds_rows = (
-        _filtered(db, current_user=user, **filters)
+        _filtered(db, current_user=user, visible_ds=visible, **filters)
         .with_entities(
             models.ExceptionRecord.dataset_id,
             models.Dataset.table_name,
@@ -220,7 +266,6 @@ def exception_facets(
     datasets = [
         schemas.FacetEntry(id=int(did), name=name or "", count=int(c)) for did, name, c in ds_rows
     ]
-    total = _filtered(db, current_user=user, **filters).count()
     return schemas.ExceptionFacets(
         status=status, severity=severity, check_type=check_type, datasets=datasets, total=total
     )
