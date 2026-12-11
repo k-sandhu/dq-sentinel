@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
 import { Link } from "react-router";
-import { api } from "../../api/client";
+import { ApiError, api } from "../../api/client";
 import { qk } from "../../api/queryKeys";
 import type {
   Assignee,
@@ -20,7 +20,16 @@ import { canEdit, useAuth } from "../../auth";
 import { checkTypeLabel } from "../../lib/checkMeta";
 import { fmtDateTime, fmtRelative, fmtValue } from "../../lib/format";
 import { Icon, Spinner } from "../ui";
-import { SevBadge, StatusPill, TRIAGE_ACTIONS } from "./shared";
+import { CONFLICT_MESSAGE, SevBadge, StatusPill, TRIAGE_ACTIONS } from "./shared";
+
+/** Snooze presets (hours); the backend caps snooze_hours at 720 (30 days). */
+const SNOOZE_OPTIONS: { hours: number; label: string }[] = [
+  { hours: 4, label: "for 4 hours" },
+  { hours: 24, label: "for 1 day" },
+  { hours: 72, label: "for 3 days" },
+  { hours: 168, label: "for 1 week" },
+  { hours: 720, label: "for 30 days" },
+];
 
 function paramSummary(check: Check | undefined): string {
   if (!check || !check.params) return "";
@@ -42,7 +51,14 @@ export default function DetailPanel({
   onClose: () => void;
   onTriage: (
     ids: number[],
-    payload: { status?: string; note?: string; assigned_to_id?: number | null; clear_assignee?: boolean },
+    payload: {
+      status?: string;
+      note?: string;
+      assigned_to_id?: number | null;
+      clear_assignee?: boolean;
+      snooze_hours?: number;
+    },
+    opts?: { onSuccess?: () => void },
   ) => void;
   triaging: boolean;
   returnFocusRef: MutableRefObject<HTMLElement | null>;
@@ -65,9 +81,11 @@ export default function DetailPanel({
   }, [exc.id]);
 
   // No single-check GET endpoint exists; fetch the dataset's checks (cached and
-  // shared with the Checks tab) and pick this one for params/rationale context.
+  // shared with the Checks tab and run detail: same endpoint, so the SAME key —
+  // byDatasetId used to fetch this list a second time) and pick this one for
+  // params/rationale context.
   const { data: checks } = useQuery({
-    queryKey: qk.checks.byDatasetId(exc.dataset_id),
+    queryKey: qk.checks.byDatasetObj(exc.dataset_id),
     queryFn: () => api.get<Check[]>(`/checks?dataset_id=${exc.dataset_id}`),
   });
   const check = checks?.find((c) => c.id === exc.check_id);
@@ -84,18 +102,34 @@ export default function DetailPanel({
     queryFn: () => api.get<ExceptionAttribution>(`/exceptions/${exc.id}/attribution`),
   });
 
+  const refreshException = () => {
+    void qc.invalidateQueries({ queryKey: qk.exceptionEvents.detail(exc.id) });
+    void qc.invalidateQueries({ queryKey: qk.exceptions.all });
+  };
+
+  // Optimistic concurrency (#166): send the version this panel rendered so a
+  // teammate's concurrent change 409s instead of being silently overwritten.
+  // The typed comment is cleared only on success — a conflict keeps it.
   const addComment = useMutation({
-    mutationFn: () => api.post<ExceptionEvent>(`/exceptions/${exc.id}/comments`, { comment }),
+    mutationFn: () =>
+      api.post<ExceptionEvent>(`/exceptions/${exc.id}/comments`, { comment, expected_version: exc.version }),
     onSuccess: () => {
       setComment("");
-      qc.invalidateQueries({ queryKey: qk.exceptionEvents.detail(exc.id) });
-      qc.invalidateQueries({ queryKey: qk.exceptions.all });
+      refreshException();
+    },
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) refreshException();
     },
   });
+  const commentConflict = addComment.error instanceof ApiError && addComment.error.status === 409;
 
   function act(status: string) {
-    onTriage([exc.id], { status, note: note || undefined });
-    setNote("");
+    // Clear the note only once the triage lands: a 409/500 must not eat it.
+    onTriage([exc.id], { status, note: note || undefined }, { onSuccess: () => setNote("") });
+  }
+
+  function snooze(hours: number) {
+    onTriage([exc.id], { status: "muted", snooze_hours: hours, note: note || undefined }, { onSuccess: () => setNote("") });
   }
 
   const lastRun = exc.last_run_id ?? exc.run_id;
@@ -128,6 +162,11 @@ export default function DetailPanel({
             First seen {fmtRelative(exc.first_seen_at)} · last seen {fmtRelative(exc.last_seen_at)}
             {exc.assigned_to ? ` · assigned to ${exc.assigned_to}` : " · unassigned"}
           </div>
+          {exc.status === "muted" && exc.snoozed_until && (
+            <div className="xw-panel-meta" data-testid="snoozed-until">
+              Snoozed until {fmtDateTime(exc.snoozed_until)}, then reopens automatically
+            </div>
+          )}
         </div>
 
         {/* 2. Triage actions */}
@@ -145,6 +184,28 @@ export default function DetailPanel({
                   {a.label}
                 </button>
               ))}
+              {/* Snooze = mute with an expiry (#61); capped at 30 days server-side. */}
+              <label className="sr-only" htmlFor={`snooze-${exc.id}`}>
+                Snooze until
+              </label>
+              <select
+                id={`snooze-${exc.id}`}
+                className="small"
+                value=""
+                disabled={triaging}
+                title="Mute until a set time, then reopen automatically"
+                onChange={(e) => {
+                  const hours = Number(e.target.value);
+                  if (hours) snooze(hours);
+                }}
+              >
+                <option value="">Snooze…</option>
+                {SNOOZE_OPTIONS.map((o) => (
+                  <option key={o.hours} value={o.hours}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="xw-panel-row">
               <select
@@ -261,6 +322,20 @@ export default function DetailPanel({
               >
                 Comment
               </button>
+            </div>
+          )}
+          {editable && addComment.isError && (
+            <div className="error-box xw-comment-error" role="alert">
+              {commentConflict ? (
+                <>
+                  {CONFLICT_MESSAGE} Your comment is kept.{" "}
+                  <button type="button" className="small ghost" onClick={refreshException}>
+                    Refresh
+                  </button>
+                </>
+              ) : (
+                (addComment.error as Error).message || "Comment failed"
+              )}
             </div>
           )}
         </div>

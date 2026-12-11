@@ -16,6 +16,12 @@ export const CHECK_TYPE_LABELS: Record<string, string> = {
   distribution_drift: "Distribution drift",
   schema_change: "Schema change",
   schema_contract: "Schema contract",
+  composite_unique: "Composite unique",
+  referential_integrity: "Referential integrity",
+  aggregate_rule: "Aggregate rule",
+  // Cross-connection reconciliation (#230) — counts/aggregates on both sides.
+  recon_row_count: "Recon: row count",
+  recon_aggregate: "Recon: aggregates",
 };
 
 export function checkTypeLabel(key: string): string {

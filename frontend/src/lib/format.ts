@@ -1,3 +1,5 @@
+import { describeCron } from "./cron";
+
 export function fmtNum(n: number | null | undefined): string {
   if (n === null || n === undefined) return "—";
   return n.toLocaleString();
@@ -104,7 +106,7 @@ export function isOverdue(iso: string | null | undefined): boolean {
 
 export function describeSchedule(kind: string | null, expr: string | null): string {
   if (!kind || !expr) return "manual";
-  if (kind === "cron") return `cron ${expr}`;
+  if (kind === "cron") return describeCron(expr);
   const mins = parseInt(expr, 10);
   if (Number.isNaN(mins)) return expr;
   if (mins % 1440 === 0) return mins === 1440 ? "daily" : `every ${mins / 1440}d`;

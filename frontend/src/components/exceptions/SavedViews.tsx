@@ -5,7 +5,7 @@
 // numbers the click didn't reproduce — UX benchmark P1.)
 
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
 import { qk } from "../../api/queryKeys";
 import type { ExceptionViewCounts } from "../../api/types";
@@ -84,19 +84,55 @@ export default function SavedViews({
   }
 
   const confirm = useConfirm();
-  const [saving, setSaving] = useState(false);
+  // One small editor serves "save" (new / update-in-place) and "rename" (#213).
+  const [editor, setEditor] = useState<null | { mode: "save" } | { mode: "rename"; original: string }>(null);
+  const saving = editor != null;
   const [name, setName] = useState("");
   useUnsavedGuard(saving && name.trim().length > 0);
+  const saveBtnRef = useRef<HTMLButtonElement>(null);
+  const renameBtnRef = useRef<HTMLButtonElement>(null);
+  // Focus returns to whichever trigger opened the editor once it closes.
+  const [returnFocus, setReturnFocus] = useState<"save" | "rename" | null>(null);
+  useEffect(() => {
+    if (editor || !returnFocus) return;
+    (returnFocus === "rename" ? renameBtnRef.current ?? saveBtnRef.current : saveBtnRef.current)?.focus();
+    setReturnFocus(null);
+  }, [editor, returnFocus]);
+
+  function closeEditor() {
+    if (editor) setReturnFocus(editor.mode);
+    setEditor(null);
+    setName("");
+  }
 
   async function saveCurrent() {
     const trimmed = name.trim();
     if (!trimmed) return;
-    if (views.some((v) => v.name === trimmed) && !await confirm({ title: `Replace saved view ${trimmed}?`, confirmLabel: "Replace" })) return;
+    // Never a silent replace: reusing a name is an explicit, confirmed choice.
+    if (views.some((v) => v.name === trimmed) && !await confirm({
+      title: `Replace view '${trimmed}'?`,
+      body: "A saved view with this name already exists. Replacing it overwrites its filters.",
+      confirmLabel: "Replace",
+    })) return;
     const next = [...views.filter((v) => v.name !== trimmed), { name: trimmed, params: currentParams }];
     persist(next);
     setChosenView(`saved:${trimmed}`);
-    setName("");
-    setSaving(false);
+    closeEditor();
+  }
+
+  async function renameView(original: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    if (trimmed !== original && views.some((v) => v.name === trimmed)) return; // blocked inline
+    persist(views.map((v) => (v.name === original ? { ...v, name: trimmed } : v))); // params untouched
+    if (chosenView === `saved:${original}`) setChosenView(`saved:${trimmed}`);
+    closeEditor();
+  }
+
+  function updateView(target: string) {
+    persist(views.map((v) => (v.name === target ? { ...v, params: currentParams } : v)));
+    setChosenView(`saved:${target}`);
+    closeEditor();
   }
 
   async function remove(name: string) {
@@ -114,6 +150,12 @@ export default function SavedViews({
   const activeSaved = explicitSaved ?? (explicitBuiltIn ? undefined : matchedSaved);
   const selectedView = activeSaved ? `saved:${activeSaved.name}` : explicitBuiltIn ? `builtin:${explicitBuiltIn.countKey}`
     : activeBuiltIn >= 0 ? `builtin:${BUILTINS[activeBuiltIn].countKey}` : "";
+  // The saved view the analyst started from, if they have since changed its filters:
+  // "Update '<name>'" rewrites it in one action instead of delete-and-recreate.
+  const baseSaved = chosenView.startsWith("saved:") ? views.find((v) => v.name === chosenView.slice(6)) : undefined;
+  const updatable = baseSaved && !sameView(baseSaved.params, currentParams, true) ? baseSaved : undefined;
+  const renameClash = editor?.mode === "rename" && name.trim() !== editor.original
+    && views.some((v) => v.name === name.trim());
 
   return (
     <div className="xw-views xw-compact-views">
@@ -133,13 +175,37 @@ export default function SavedViews({
           {views.map((v) => <option key={v.name} value={`saved:${v.name}`}>{v.name}</option>)}
         </optgroup>}
       </select>
-      {!saving && <button className="small ghost" onClick={() => setSaving(true)}>Save view</button>}
+      <button ref={saveBtnRef} className="small ghost" aria-expanded={editor?.mode === "save"}
+        onClick={() => { setName(""); setEditor({ mode: "save" }); }}>Save view</button>
+      {activeSaved && <button ref={renameBtnRef} className="small ghost" aria-label={`Rename saved view ${activeSaved.name}`}
+        aria-expanded={editor?.mode === "rename"}
+        onClick={() => { setName(activeSaved.name); setEditor({ mode: "rename", original: activeSaved.name }); }}>Rename</button>}
       {activeSaved && <button className="small ghost" aria-label={`Delete saved view ${activeSaved.name}`}
         onClick={() => void remove(activeSaved.name)}>Delete view</button>}
-      {saving && <form className="xw-save-view-form" onSubmit={(e) => { e.preventDefault(); void saveCurrent(); }}>
-        <input aria-label="View name" placeholder="View name" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
-        <button className="small" disabled={!name.trim()} type="submit">Save</button>
-        <button className="small ghost" type="button" onClick={() => { setSaving(false); setName(""); }}>Cancel</button>
+      {editor && <form className="xw-save-view-form" aria-label={editor.mode === "rename" ? "Rename saved view" : "Save view"}
+        onKeyDown={(e) => {
+          // Esc cancels; stop it here so the workspace's Escape (close panel /
+          // clear selection) doesn't also fire.
+          if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeEditor(); }
+        }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (editor.mode === "rename") void renameView(editor.original);
+          else void saveCurrent();
+        }}>
+        <input aria-label="View name" placeholder="View name" value={name} maxLength={80}
+          aria-invalid={renameClash || undefined} aria-describedby="xw-view-hint"
+          onChange={(e) => setName(e.target.value)} autoFocus />
+        {editor.mode === "save" && updatable && <button className="small primary" type="button"
+          onClick={() => updateView(updatable.name)}>Update '{updatable.name}'</button>}
+        <button className={`small${editor.mode === "save" && updatable ? "" : " primary"}`}
+          disabled={!name.trim() || renameClash} type="submit">
+          {editor.mode === "rename" ? "Rename" : updatable ? "Save as new" : "Save"}
+        </button>
+        <button className="small ghost" type="button" onClick={closeEditor}>Cancel</button>
+        <span id="xw-view-hint" className="xw-view-hint" aria-live="polite">
+          {renameClash ? `A view named '${name.trim()}' already exists` : "Saved on this browser"}
+        </span>
       </form>}
     </div>
   );

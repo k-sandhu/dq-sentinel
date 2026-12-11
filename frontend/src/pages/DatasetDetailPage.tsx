@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { api, ApiError } from "../api/client";
 import { qk } from "../api/queryKeys";
@@ -14,16 +14,21 @@ import { useUnsavedGuard } from "../lib/useUnsavedGuard";
 import ChecksTab from "./dataset/ChecksTab";
 import ContractTab from "./dataset/ContractTab";
 import CodeTab from "./dataset/CodeTab";
-import DashboardsTab from "./dataset/DashboardsTab";
 import ExceptionsTab from "./dataset/ExceptionsTab";
 import KnowledgeTab from "./dataset/KnowledgeTab";
-import LineageTab from "./dataset/LineageTab";
 import MonitorPackTab from "./dataset/MonitorPackTab";
 import ProfileTab from "./dataset/ProfileTab";
-import RcaTab from "./dataset/RcaTab";
 import RunsTab from "./dataset/RunsTab";
 import SchemaTab from "./dataset/SchemaTab";
 import "../styles/navigation.css";
+
+// The three tabs that pull a heavy stack load on demand. Statically imported,
+// they made every dataset visit — overwhelmingly to Overview / Checks / Issues
+// — download @xyflow + dagre (Lineage), recharts (Dashboards) and
+// react-markdown (Root cause): ~830 kB of JS no default tab renders.
+const DashboardsTab = lazy(() => import("./dataset/DashboardsTab"));
+const LineageTab = lazy(() => import("./dataset/LineageTab"));
+const RcaTab = lazy(() => import("./dataset/RcaTab"));
 
 const TABS = ["profile", "code", "schema", "lineage", "contract", "monitors", "checks", "runs", "exceptions", "dashboards", "knowledge", "rca"] as const;
 type Tab = (typeof TABS)[number];
@@ -78,6 +83,8 @@ export default function DatasetDetailPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: qk.profile.detail(datasetId) });
       qc.invalidateQueries({ queryKey: qk.datasets.all });
+      // Profiling refreshes PII suggestions on the knowledge row (#245).
+      qc.invalidateQueries({ queryKey: qk.knowledge.detail(datasetId) });
     },
   });
 
@@ -99,8 +106,7 @@ export default function DatasetDetailPage() {
       guard.bypass(() => navigate("/datasets", { replace: true }));
       // Rollups that counted this dataset must recompute immediately.
       qc.invalidateQueries({ queryKey: qk.datasets.all });
-      qc.invalidateQueries({ queryKey: qk.dashboard.all });
-      qc.invalidateQueries({ queryKey: qk.dashboardConsole.all });
+      qc.invalidateQueries({ queryKey: qk.dashboard.all }); // includes the console key
       qc.invalidateQueries({ queryKey: qk.scorecards.all });
       qc.invalidateQueries({ queryKey: qk.reliability.all });
       qc.invalidateQueries({ queryKey: qk.catalog.all });
@@ -263,7 +269,11 @@ export default function DatasetDetailPage() {
       )}
       {active === "code" && <CodeTab datasetId={datasetId} />}
       {active === "schema" && <SchemaTab datasetId={datasetId} />}
-      {active === "lineage" && <LineageTab dataset={dataset} />}
+      {active === "lineage" && (
+        <Suspense fallback={<Spinner label="Loading lineage…" />}>
+          <LineageTab dataset={dataset} />
+        </Suspense>
+      )}
       {active === "contract" && <ContractTab dataset={dataset} />}
       {active === "monitors" && (
         <MonitorPackTab
@@ -276,9 +286,17 @@ export default function DatasetDetailPage() {
       {active === "checks" && <ChecksTab datasetId={datasetId} hasProfile={!!profileQuery.data} />}
       {active === "runs" && <RunsTab datasetId={datasetId} />}
       {active === "exceptions" && <ExceptionsTab datasetId={datasetId} />}
-      {active === "dashboards" && <DashboardsTab datasetId={datasetId} hasProfile={!!profileQuery.data} />}
+      {active === "dashboards" && (
+        <Suspense fallback={<Spinner label="Loading dashboards…" />}>
+          <DashboardsTab datasetId={datasetId} hasProfile={!!profileQuery.data} />
+        </Suspense>
+      )}
       {active === "knowledge" && <KnowledgeTab datasetId={datasetId} />}
-      {active === "rca" && <RcaTab datasetId={datasetId} />}
+      {active === "rca" && (
+        <Suspense fallback={<Spinner label="Loading root cause…" />}>
+          <RcaTab datasetId={datasetId} />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -1,9 +1,9 @@
 // Reliability dashboard (#102): SLA attainment, error budgets, MTTR and a
 // per-SLA attainment trend. Editors can define dataset SLAs and re-evaluate.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
-import type { CSSProperties } from "react";
-import { Link } from "react-router";
+import { useId, useRef, useState } from "react";
+import type { CSSProperties, KeyboardEvent } from "react";
+import { Link, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type {
   Dataset,
@@ -16,8 +16,10 @@ import type {
 } from "../api/types";
 import { canEdit, useAuth } from "../auth";
 import { useConfirm } from "../components/confirm";
+import { Sparkline } from "../components/Sparkline";
 import { ErrorBox, Icon, Spinner } from "../components/ui";
 import { timeAgo } from "../lib/format";
+import ReliabilityOpsTab from "./ReliabilityOpsTab";
 
 function pct(x: number): string {
   return `${(x * 100).toFixed(2)}%`;
@@ -38,20 +40,17 @@ function attainmentTone(sla: Sla): string {
   return sla.latest.budget_consumed >= 0.5 ? "warn" : "ok";
 }
 
-// Dependency-free attainment sparkline (matches the app's hand-rolled-SVG style).
-function Sparkline({ evals, objective }: { evals: SLAEvaluation[]; objective: number }) {
-  if (evals.length < 2) return <span className="sub">not enough history yet</span>;
-  const w = 280;
-  const h = 48;
-  const xs = evals.map((_, i) => (i / (evals.length - 1)) * w);
-  const ys = evals.map((e) => h - e.attainment * h);
-  const pts = xs.map((x, i) => `${x.toFixed(1)},${ys[i].toFixed(1)}`).join(" ");
-  const objY = h - objective * h;
+// Attainment trend: the shared dependency-free sparkline on a 0..1 scale with the
+// objective as a dashed reference line.
+function AttainmentSparkline({ evals, objective }: { evals: SLAEvaluation[]; objective: number }) {
   return (
-    <svg width={w} height={h} style={{ overflow: "visible" }} role="img" aria-label="Attainment trend">
-      <line x1={0} y1={objY} x2={w} y2={objY} stroke="var(--warn-strong, #c77)" strokeDasharray="3 3" strokeWidth={1} />
-      <polyline points={pts} fill="none" stroke="var(--brand)" strokeWidth={2} />
-    </svg>
+    <Sparkline
+      values={evals.map((e) => e.attainment)}
+      min={0}
+      max={1}
+      reference={objective}
+      label="Attainment trend"
+    />
   );
 }
 
@@ -341,7 +340,7 @@ function SlaCard({ sla }: { sla: Sla }) {
           {detail.isLoading && <Spinner label="Loading trend…" />}
           {detail.data && (
             <>
-              <Sparkline evals={detail.data.evaluations} objective={sla.objective} />
+              <AttainmentSparkline evals={detail.data.evaluations} objective={sla.objective} />
               <div className="sub" style={{ marginTop: 4 }}>
                 Attainment over the last {detail.data.evaluations.length} evaluation(s); dashed line = objective.
               </div>
@@ -448,39 +447,100 @@ function NewSlaForm() {
   );
 }
 
+type ReliabilityTab = "slas" | "ops";
+const TABS: { id: ReliabilityTab; label: string }[] = [
+  { id: "slas", label: "SLAs" },
+  { id: "ops", label: "Operations" },
+];
+
 export default function ReliabilityPage() {
   const { user } = useAuth();
+  const [params, setParams] = useSearchParams();
+  const tab: ReliabilityTab = params.get("tab") === "ops" ? "ops" : "slas";
+  const tabRefs = useRef<Record<ReliabilityTab, HTMLButtonElement | null>>({ slas: null, ops: null });
   const { data, isLoading, error } = useQuery({
     queryKey: ["reliability"],
     queryFn: () => api.get<Reliability>("/sla/reliability"),
+    enabled: tab === "slas",
   });
+
+  const select = (next: ReliabilityTab, focus = false) => {
+    const qs = new URLSearchParams(params);
+    if (next === "ops") qs.set("tab", "ops");
+    else qs.delete("tab");
+    setParams(qs, { replace: true });
+    if (focus) tabRefs.current[next]?.focus();
+  };
+  // WAI-ARIA tabs: arrows move (and activate) between tabs, Home/End jump.
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const i = TABS.findIndex((t) => t.id === tab);
+    const to =
+      e.key === "ArrowRight" ? TABS[(i + 1) % TABS.length]
+      : e.key === "ArrowLeft" ? TABS[(i - 1 + TABS.length) % TABS.length]
+      : e.key === "Home" ? TABS[0]
+      : e.key === "End" ? TABS[TABS.length - 1]
+      : null;
+    if (!to) return;
+    e.preventDefault();
+    select(to.id, true);
+  };
 
   return (
     <div className="page">
       <div className="page-header">
         <div>
           <h1>Reliability</h1>
-          <div className="sub">SLA attainment, error budgets and time-to-resolve across your datasets.</div>
+          <div className="sub">
+            {tab === "ops"
+              ? "How fast the team acknowledges and resolves incidents, how much alerting is noise, and which checks need attention."
+              : "SLA attainment, error budgets and time-to-resolve across your datasets."}
+          </div>
         </div>
-        {data && (
+        {tab === "slas" && data && (
           <div className="chip-row" style={{ alignItems: "center" }}>
             <span className="pill tone-neutral">{data.total} SLAs</span>
             <span className={`pill tone-${data.breached ? "danger" : "ok"}`}>{data.breached} breached</span>
           </div>
         )}
       </div>
-      <ErrorBox error={error} />
-      {canEdit(user) && <NewSlaForm />}
-      {isLoading && <Spinner label="Loading SLAs…" />}
-      {data && data.slas.length === 0 && (
-        <div className="card card-pad sub">
-          No SLAs yet. {canEdit(user) ? "Create one above" : "Ask an editor to define one"} — or set a
-          dataset's freshness SLA in its Knowledge tab and it'll be tracked here automatically.
-        </div>
-      )}
-      {data?.slas.map((s) => (
-        <SlaCard key={s.id} sla={s} />
-      ))}
+      <div className="tabs" role="tablist" aria-label="Reliability views" onKeyDown={onKeyDown}>
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            ref={(el) => { tabRefs.current[t.id] = el; }}
+            type="button"
+            role="tab"
+            id={`reliability-tab-${t.id}`}
+            aria-selected={tab === t.id}
+            aria-controls={`reliability-panel-${t.id}`}
+            tabIndex={tab === t.id ? 0 : -1}
+            className={`tab${tab === t.id ? " on" : ""}`}
+            onClick={() => select(t.id)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" id={`reliability-panel-${tab}`} aria-labelledby={`reliability-tab-${tab}`}>
+        {tab === "ops" ? (
+          <ReliabilityOpsTab />
+        ) : (
+          <>
+            <ErrorBox error={error} />
+            {canEdit(user) && <NewSlaForm />}
+            {isLoading && <Spinner label="Loading SLAs…" />}
+            {data && data.slas.length === 0 && (
+              <div className="card card-pad sub">
+                No SLAs yet. {canEdit(user) ? "Create one above" : "Ask an editor to define one"} — or set a
+                dataset's freshness SLA in its Knowledge tab and it'll be tracked here automatically.
+              </div>
+            )}
+            {data?.slas.map((s) => (
+              <SlaCard key={s.id} sla={s} />
+            ))}
+          </>
+        )}
+      </div>
     </div>
   );
 }

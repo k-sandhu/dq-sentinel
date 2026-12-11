@@ -192,7 +192,17 @@ class TableKnowledge(Base):
     slo_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     slo_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     pii_columns: Mapped[list] = mapped_column(JSON, default=list)  # column names redacted in LLM prompts
+    # Profile-time PII classification SUGGESTIONS (#245): [{column, category, score, reasons,
+    # status}]. Never enforced — only pii_columns is; an editor accepts into it.
+    pii_suggestions: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    # Tables this one is loaded from (#32): RCA lineage context for physical tables.
+    upstream_tables: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     notes: Mapped[str] = mapped_column(Text, default="")
+    # Noise controls (#61): recurring windows during which the dataset is known to
+    # be mid-load. Entries {"days": [0..6], "start": "HH:MM", "end": "HH:MM",
+    # "tz": IANA}; days are Python weekdays (0=Monday) of the day the window
+    # STARTS. Checks still run and results persist — only notifications are held.
+    maintenance_windows: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -308,7 +318,12 @@ class Check(Base):
 
 class CheckRun(Base):
     __tablename__ = "check_runs"
-    __table_args__ = (Index("ix_runs_check_started", "check_id", "started_at"),)
+    __table_args__ = (
+        Index("ix_runs_check_started", "check_id", "started_at"),
+        # Dashboard runs_24h / 7-day pass rate / 14-day trend filter on started_at
+        # alone (perf pass 1, migration 0015_api_read_indexes).
+        Index("ix_runs_started", "started_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     check_id: Mapped[int] = mapped_column(ForeignKey("checks.id"))
@@ -438,6 +453,15 @@ class ExceptionRecord(Base):
         Index("ix_exc_status_last_seen", "status", "last_seen_at"),
         # --- exceptions workbench (#56): "assigned to me" queues ---
         Index("ix_exc_assigned", "assigned_to_id", "status"),
+        # --- analyst read paths (perf pass 1, migration 0015_api_read_indexes) ---
+        # Covering index for "open exceptions per dataset" GROUP BYs (datasets list,
+        # dashboard worst datasets, console movers) and grant-scoped status counts.
+        Index("ix_exc_status_dataset", "status", "dataset_id"),
+        # Console "new in the last 24h" counts + movers, and the #248 ops noise-funnel
+        # window, range-scan by first_seen_at.
+        Index("ix_exc_first_seen", "first_seen_at"),
+        # Console "resolved in the last 24h": status='resolved' AND marked_at >= ?.
+        Index("ix_exc_status_marked", "status", "marked_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -482,6 +506,11 @@ class ExceptionRecord(Base):
     # reconcile UPDATEs and raise StaleDataError mid-run; only the triage path
     # checks it, under SELECT ... FOR UPDATE.
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+
+    # Noise controls (#61): a `muted` record with a snooze lapses back to `open`
+    # once this passes. Expiry is evaluated at read/reconcile time
+    # (core/snooze.py) so it needs no worker sweep. NULL = mute without expiry.
+    snoozed_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     run: Mapped[CheckRun] = relationship(
         back_populates="exceptions", foreign_keys=[run_id]

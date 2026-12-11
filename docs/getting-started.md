@@ -47,10 +47,12 @@ SLAs, PII columns). Review the proposals and activate the ones you want — a lo
 proposal list starts collapsed, and *Activate all* / *Dismiss all* clear it in
 one step.
 
-The registry ships 14 check types: `not_null`, `unique`, `accepted_values`,
-`range`, `string_length`, `regex_match`, `schema_contract`, `freshness`,
-`row_count_min`, `row_count_anomaly`, `custom_sql`, `ml_outlier`,
-`distribution_drift`, and `schema_change`.
+The registry ships 19 check types: `not_null`, `unique`, `composite_unique`,
+`accepted_values`, `range`, `string_length`, `regex_match`, `schema_contract`,
+`freshness`, `row_count_min`, `row_count_anomaly`, `aggregate_rule`,
+`referential_integrity`, `custom_sql`, `ml_outlier`, `distribution_drift`,
+`schema_change`, and the cross-connection reconciliation pair `recon_row_count`
+and `recon_aggregate`.
 
 ## 5. Let the worker run them
 

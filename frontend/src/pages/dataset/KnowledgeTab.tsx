@@ -4,8 +4,10 @@ import { api } from "../../api/client";
 import { qk } from "../../api/queryKeys";
 import type { Knowledge } from "../../api/types";
 import { canEdit, useAuth } from "../../auth";
+import MaintenanceWindowsEditor from "../../components/MaintenanceWindowsEditor";
 import { ErrorBox, Spinner } from "../../components/ui";
 import { useUnsavedGuard } from "../../lib/useUnsavedGuard";
+import PiiSuggestions from "./PiiSuggestions";
 
 const EMPTY: Knowledge = {
   business_context: "",
@@ -19,8 +21,12 @@ const EMPTY: Knowledge = {
   slo_window_days: null,
   slo_enabled: true,
   pii_columns: [],
+  upstream_tables: [],
   notes: "",
+  maintenance_windows: [],
 };
+
+const splitList = (text: string) => text.split(",").map((s) => s.trim()).filter(Boolean);
 
 function parseOptionalNumber(raw: string): { value: number | null; invalid: boolean } {
   if (raw.trim() === "") return { value: null, invalid: false };
@@ -34,6 +40,7 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
   const editable = canEdit(user);
   const [form, setForm] = useState<Knowledge>(EMPTY);
   const [piiText, setPiiText] = useState("");
+  const [upstreamText, setUpstreamText] = useState("");
   const [sloTargetText, setSloTargetText] = useState("");
   const [sloWindowText, setSloWindowText] = useState("");
   const [saved, setSaved] = useState(false);
@@ -47,6 +54,9 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
     pii: `${uid}-pii`,
     piiCaption: `${uid}-pii-caption`,
     piiHint: `${uid}-pii-hint`,
+    upstream: `${uid}-upstream`,
+    upstreamCaption: `${uid}-upstream-caption`,
+    upstreamHint: `${uid}-upstream-hint`,
     sloGroup: `${uid}-slo-group`,
     sloEnabled: `${uid}-slo-enabled`,
     sloHint: `${uid}-slo-hint`,
@@ -67,6 +77,7 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
     if (data) {
       setForm({ ...EMPTY, ...data });
       setPiiText((data.pii_columns ?? []).join(", "));
+      setUpstreamText((data.upstream_tables ?? []).join(", "));
       setSloTargetText(data.slo_target_score == null ? "" : String(data.slo_target_score));
       setSloWindowText(data.slo_window_days == null ? "" : String(data.slo_window_days));
     }
@@ -79,16 +90,22 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
   const targetInvalid =
     targetParsed.invalid || (targetParsed.value !== null && (targetParsed.value < 0 || targetParsed.value > 100));
   const windowInvalid = windowParsed.invalid || (windowParsed.value !== null && windowParsed.value <= 0);
+  const maintenanceInvalid = (form.maintenance_windows ?? []).some((w) => w.days.length === 0 || !w.start || !w.end);
 
   const save = useMutation({
     mutationFn: () => {
       if (targetInvalid || windowInvalid) throw new Error("Fix invalid SLO fields before saving.");
+      if (maintenanceInvalid) throw new Error("Each maintenance window needs at least one day and a start/end time.");
       return api.put<Knowledge>(`/datasets/${datasetId}/knowledge`, {
         ...form,
         freshness_sla_hours: form.freshness_sla_hours || null,
         slo_target_score: targetParsed.value,
         slo_window_days: windowParsed.value,
-        pii_columns: piiText.split(",").map((s) => s.trim()).filter(Boolean),
+        pii_columns: splitList(piiText),
+        upstream_tables: splitList(upstreamText),
+        // Never echo suggestions back: omitted = the server keeps the fresh copy a
+        // re-profile may have written since this form loaded (#245).
+        pii_suggestions: undefined,
       });
     },
     onSuccess: () => {
@@ -101,12 +118,12 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
   // Dirty = the loaded form differs from what's on the server (and we're not mid-save).
   const baseline =
     data != null
-      ? `${JSON.stringify({ ...EMPTY, ...data })}|${(data.pii_columns ?? []).join(", ")}|${
-          data.slo_target_score ?? ""
-        }|${data.slo_window_days ?? ""}`
+      ? `${JSON.stringify({ ...EMPTY, ...data })}|${(data.pii_columns ?? []).join(", ")}|${(
+          data.upstream_tables ?? []
+        ).join(", ")}|${data.slo_target_score ?? ""}|${data.slo_window_days ?? ""}`
       : null;
   const dirty =
-    baseline !== null && !save.isPending && `${JSON.stringify(form)}|${piiText}|${sloTargetText}|${sloWindowText}` !== baseline;
+    baseline !== null && !save.isPending && `${JSON.stringify(form)}|${piiText}|${upstreamText}|${sloTargetText}|${sloWindowText}` !== baseline;
 
   // One guard for every way this form can be abandoned: the dataset tab strip, any
   // sidebar/breadcrumb link, a global-search hit, or a tab close (BF-3, #284).
@@ -211,6 +228,24 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
             </label>
           </div>
           <div className="form-row">
+            <label className="field" htmlFor={id.upstream}>
+              <span id={id.upstreamCaption}>Upstream tables</span>
+              <input
+                id={id.upstream}
+                type="text"
+                aria-labelledby={id.upstreamCaption}
+                aria-describedby={id.upstreamHint}
+                value={upstreamText}
+                onChange={(e) => setUpstreamText(e.target.value)}
+                placeholder="erp_export, staging.orders_raw"
+              />
+              <div className="field-hint" id={id.upstreamHint}>
+                Comma-separated. Tables this one is loaded from — the RCA agent will investigate them.
+                Views are detected automatically from their definitions.
+              </div>
+            </label>
+          </div>
+          <div className="form-row">
             {/* Was a <label> nested inside a <label> — invalid, and it made the
                 checkbox's accessible name the whole block ("Reliability SLO
                 Enabled Target source: …"). A group caption + one label per
@@ -291,27 +326,41 @@ export default function KnowledgeTab({ datasetId }: { datasetId: number }) {
               )}
             </label>
           </div>
+          <MaintenanceWindowsEditor
+            value={form.maintenance_windows ?? []}
+            onChange={(next) => set("maintenance_windows", next)}
+            disabled={!editable}
+          />
           <label className="field">
             Other notes
             <textarea value={form.notes} onChange={(e) => set("notes", e.target.value)} placeholder="Anything else an analyst (or the AI) should know" />
           </label>
           {editable && (
-            <button className="primary" onClick={() => save.mutate()} disabled={save.isPending || targetInvalid || windowInvalid}>
+            <button className="primary" onClick={() => save.mutate()} disabled={save.isPending || targetInvalid || windowInvalid || maintenanceInvalid}>
               {save.isPending ? "Saving…" : "Save knowledge"}
             </button>
           )}
         </fieldset>
       </div>
-      <div className="card card-pad" style={{ background: "var(--card2)" }}>
-        <h3>How knowledge is used</h3>
-        <ul style={{ fontSize: 13, lineHeight: 1.8, paddingLeft: 18, margin: 0 }}>
-          <li><strong>Known issues</strong> → the AI proposes checks that catch recurrences.</li>
-          <li><strong>Freshness SLA</strong> → sets thresholds on generated freshness checks (severity becomes <em>error</em>).</li>
-          <li><strong>Importance</strong> → scales the severity of proposals.</li>
-          <li><strong>PII columns</strong> → values are redacted from every LLM prompt and tool result.</li>
-          <li><strong>Context & notes</strong> → grounds the root-cause analyst when it investigates failures.</li>
-          <li>Triage decisions (marking exceptions <em>expected</em> with notes) build up institutional memory alongside this page.</li>
-        </ul>
+      <div style={{ display: "grid", gap: 16 }}>
+        <PiiSuggestions
+          datasetId={datasetId}
+          suggestions={data?.pii_suggestions ?? []}
+          editable={editable}
+          blocked={dirty}
+        />
+        <div className="card card-pad" style={{ background: "var(--card2)" }}>
+          <h3>How knowledge is used</h3>
+          <ul style={{ fontSize: 13, lineHeight: 1.8, paddingLeft: 18, margin: 0 }}>
+            <li><strong>Known issues</strong> → the AI proposes checks that catch recurrences.</li>
+            <li><strong>Freshness SLA</strong> → sets thresholds on generated freshness checks (severity becomes <em>error</em>).</li>
+            <li><strong>Importance</strong> → scales the severity of proposals.</li>
+            <li><strong>PII columns</strong> → values are redacted from every LLM prompt and tool result.</li>
+            <li><strong>Maintenance windows</strong> → alerts are held during scheduled loads; runs still happen and are marked.</li>
+            <li><strong>Context & notes</strong> → grounds the root-cause analyst when it investigates failures.</li>
+            <li>Triage decisions (marking exceptions <em>expected</em> with notes) build up institutional memory alongside this page.</li>
+          </ul>
+        </div>
       </div>
     </div>
   );

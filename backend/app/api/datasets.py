@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 
@@ -12,6 +12,7 @@ from app.connectors.sa import connector_for
 from app.core import schema_monitor, scorecards
 from app.core.deletion import cleanup_dataset_dependents
 from app.core.monitors import ensure_monitor_pack, reconcile_monitor_pack
+from app.core.pii_detect import refresh_pii_suggestions
 from app.core.profiler import jsonable, profile_dataset
 from app.db import get_db
 from app.models import utcnow
@@ -148,7 +149,7 @@ def get_columns(
 @router.get("/{dataset_id}/preview", response_model=schemas.PreviewOut)
 def preview(
     dataset_id: int,
-    limit: int = 50,
+    limit: int = Query(50, ge=1),  # negative LIMIT used to reach the source -> 500
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
@@ -195,6 +196,8 @@ def run_profile(
         pass
     db.flush()
     reconcile_monitor_pack(db, ds, profile, actor_id=user.id)
+    # PII suggestions from the evidence just stored (#245); never raises.
+    refresh_pii_suggestions(db, ds, profile)
     db.commit()
     db.refresh(profile)
     return _profile_out(profile)

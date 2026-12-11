@@ -211,6 +211,12 @@ class Settings(BaseSettings):
     exception_sample_rows: int = 50
     agent_query_row_limit: int = 200
     ml_max_rows: int = 50_000
+    # Check thresholds (#199): bottom of the resolution chain (check params ->
+    # dataset monitor-pack sensitivity -> these). DQ_DEFAULT_FAIL_RATIO switches
+    # threshold-less checks to ratio mode; unset keeps the count tolerance.
+    default_tolerance: int = Field(default=0, ge=0)
+    default_warn_ratio: float | None = Field(default=None, ge=0, le=1)
+    default_fail_ratio: float | None = Field(default=None, ge=0, le=1)
     ml_n_jobs: int = Field(default=1, ge=1)
 
     # Worker

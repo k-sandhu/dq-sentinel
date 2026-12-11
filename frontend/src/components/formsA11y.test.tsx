@@ -80,6 +80,7 @@ const CHECK: Check = {
   last_run_at: null,
   last_status: null,
   created_at: "2026-07-01T00:00:00Z",
+  flaky: false,
 };
 
 const RANGE_TYPE: CheckTypeInfo = {
@@ -276,7 +277,9 @@ const KNOWLEDGE: Knowledge = {
   slo_window_days: null,
   slo_enabled: true,
   pii_columns: [],
+  upstream_tables: [],
   notes: "",
+  maintenance_windows: [],
 };
 
 describe("Knowledge tab", () => {

@@ -239,6 +239,16 @@ export interface ScorecardHistory {
   points: ScorecardHistoryPoint[]; // oldest first, then key for multi-series requests
 }
 
+/** Profile-time PII classification suggestion (#245). Evidence is counts and
+ * categories only — never a sampled value. Only `pii_columns` is enforced. */
+export interface PiiSuggestion {
+  column: string;
+  category: string; // email | phone | national_id | credit_card | ip_address | date_of_birth | person_name | address | financial | demographic | other
+  score: number; // 0..1
+  reasons: string[];
+  status: "suggested" | "accepted" | "dismissed";
+}
+
 export interface Knowledge {
   dataset_id?: number;
   business_context: string;
@@ -252,8 +262,22 @@ export interface Knowledge {
   slo_window_days: number | null;
   slo_enabled: boolean;
   pii_columns: string[];
+  /** Tables this one is loaded from (#32); the RCA agent investigates them. */
+  upstream_tables: string[];
   notes: string;
+  /** Noise controls (#61): recurring load windows; notifications held inside them. */
+  maintenance_windows: MaintenanceWindow[];
   updated_at?: string | null;
+  // Read-only here: send it only to change it (omitted = server keeps its copy).
+  pii_suggestions?: PiiSuggestion[];
+}
+
+/** Mirrors schemas.MaintenanceWindow (#61). days = weekdays the window STARTS (0=Monday). */
+export interface MaintenanceWindow {
+  days: number[];
+  start: string; // HH:MM
+  end: string; // HH:MM; end < start wraps past midnight
+  tz: string; // IANA name, default "UTC"
 }
 
 export interface Check {
@@ -274,6 +298,8 @@ export interface Check {
   last_run_at: string | null;
   last_status: string | null;
   created_at: string;
+  /** Noise controls (#61): outcome flipped >= 3 times in the last 10 runs. */
+  flaky: boolean;
 }
 
 // ---- check versioning + rollback (#185) ----
@@ -351,7 +377,15 @@ export interface CheckTypeInfo {
   label: string;
   description: string;
   needs_column: boolean;
-  params: { name: string; type: string; required: boolean; default: unknown; description: string }[];
+  params: {
+    name: string;
+    type: string;
+    required: boolean;
+    default: unknown;
+    description: string;
+    // Closed choice set (e.g. aggregate_rule `agg`); the params form renders a select.
+    options?: unknown[];
+  }[];
 }
 
 export interface GenerateResult {
@@ -426,6 +460,16 @@ export interface DataContractDiff {
   changed: string[];
 }
 
+/** `Run.metrics.effective_threshold` — the band a run was judged against (#199). */
+export interface EffectiveThreshold {
+  threshold_mode: "count" | "ratio";
+  fail_at: number;
+  warn_at: number | null;
+  threshold_source: "check" | "monitor_pack" | "default";
+  /** Observed value compared to the band: the violation count, or violations / rows in ratio mode. */
+  basis: number;
+}
+
 export interface Run {
   id: number;
   check_id: number;
@@ -442,6 +486,41 @@ export interface Run {
   error_message: string;
   triggered_by: string;
   exception_count: number;
+}
+
+// ---- reconciliation run metrics (#230) — shapes of Run.metrics for recon_* checks ----
+// Side "a" is the check's own (primary) dataset, side "b" the counterpart connection.
+export type ReconBand = "pass" | "warn" | "fail";
+
+export interface ReconRowCountMetrics {
+  count_a: number;
+  count_b: number;
+  delta: number;
+  pct: number; // percent of max(|count_a|, 1)
+  band: ReconBand; // "warn" = near miss: the run passes, no exceptions
+  threshold_mode: "count" | "ratio";
+  warn_at: number | null;
+  fail_at: number | null;
+  duration_a_ms: number;
+  duration_b_ms: number;
+  counterpart_connection_id: number;
+}
+
+export interface ReconMeasure {
+  measure: string; // e.g. "sum(quantity)"
+  a: number | string | null;
+  b: number | string | null;
+  delta: number | null; // null when compared exactly (non-numeric / NULL side)
+  pct: number | null;
+  ok: boolean;
+}
+
+export interface ReconAggregateMetrics {
+  measures: ReconMeasure[];
+  out_of_tolerance: number;
+  duration_a_ms: number;
+  duration_b_ms: number;
+  counterpart_connection_id: number;
 }
 
 // ---- exceptions (workbench: #55 identity, #56 triage workflow, #57 API v2) ----
@@ -473,6 +552,10 @@ export interface ExceptionRecord {
   // triage workflow (#56)
   assigned_to_id: number | null;
   assigned_to: string | null;
+  /** Only on POST /exceptions/triage responses (#212): status right before that request. */
+  previous_status?: ExceptionStatus | null;
+  /** Noise controls (#61): muted until this UTC time, then lapses back to open. */
+  snoozed_until: string | null;
 }
 
 export interface ExceptionEvent {
@@ -576,7 +659,28 @@ export interface RcaEvidence {
 
 export interface RcaAction {
   action: string;
-  kind: "fix_data" | "fix_pipeline" | "adjust_check" | "investigate";
+  kind: "fix_data" | "fix_pipeline" | "adjust_check" | "investigate" | "upstream";
+}
+
+/** A recent non-passing check on an upstream table, at investigation time. */
+export interface RcaUpstreamFailure {
+  check: string;
+  check_type: string;
+  status: string;
+  run_id: number | null;
+  at: string | null;
+}
+
+/** An upstream table of the investigated dataset (#32). Assembled by the backend from
+ *  lineage + owner-declared upstreams — context, not model output. */
+export interface RcaUpstream {
+  table: string;
+  source: string; // "view definition" | "declared by owner"
+  dataset_id: number | null;
+  health: string; // pass | warn | fail | unknown
+  failing_checks: number;
+  open_exceptions: number;
+  recent_failures: RcaUpstreamFailure[];
 }
 
 /** Structured RCA payload (backend `RcaReport` in schemas.py). The API fills every
@@ -590,6 +694,7 @@ export interface RcaReport {
   likely_cause?: string;
   recommended_actions?: RcaAction[];
   confidence?: "low" | "medium" | "high" | null;
+  upstream?: RcaUpstream[];
 }
 
 export interface RcaSession {
@@ -1128,12 +1233,8 @@ export type ChatWsEvent =
 // GET /exceptions returns this envelope; metric/exceptions dashboard widgets read
 // `total` (the count) and `items` (the rows) from it with their stored params, so
 // a widget's number is always identical to the triage queue's for the same filters.
-export interface ExceptionPage {
-  items: ExceptionRecord[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+// (ExceptionPage is declared once, above with the exceptions types — a second
+// identical declaration merged silently and would drift on a one-sided edit.)
 
 // ---- audit log (issue #30) ----
 export interface AuditEntry {
@@ -1349,3 +1450,99 @@ export interface ApiToken {
   expires_at: string; revoked_at: string | null;
 }
 export interface ApiTokenCreated extends ApiToken { token: string }
+
+// ---- operations analytics (#248) — mirrors schemas.Ops*Out ----
+/** MTTA/MTTR. `count` = incidents opened in the window; `measured` = those that
+ *  contribute (acknowledged for MTTA, resolved for MTTR). null mean/median means
+ *  nothing to measure — render "—", never 0. */
+export interface OpsTiming {
+  count: number;
+  measured: number;
+  mean_seconds: number | null;
+  median_seconds: number | null;
+  definition: string;
+}
+export interface OpsActionRate {
+  total: number;
+  actioned: number;
+  rate: number | null;
+  definition: string;
+}
+export interface OpsDowntimeDataset {
+  dataset_id: number;
+  name: string;
+  minutes: number;
+}
+export interface OpsDowntime {
+  total_minutes: number;
+  top: OpsDowntimeDataset[];
+  definition: string;
+}
+export interface OpsFunnel {
+  created: number;
+  triaged: number;
+  suppressed: number;
+  resolved: number;
+  still_open: number;
+  triaged_pct: number | null;
+  suppressed_pct: number | null;
+  resolved_pct: number | null;
+  still_open_pct: number | null;
+  definition: string;
+}
+export interface OpsHygieneItem {
+  check_id: number;
+  check_name: string;
+  dataset_id: number;
+  dataset_name: string;
+  value: number;
+}
+export interface OpsHygiene {
+  never_failed: OpsHygieneItem[];
+  untriaged: OpsHygieneItem[];
+  noisy: OpsHygieneItem[];
+  definitions: Record<string, string>;
+}
+export interface OpsDailyPoint {
+  day: string;
+  incidents_opened: number;
+  incidents_resolved: number;
+  exceptions_created: number;
+  downtime_minutes: number;
+}
+export interface OpsSummary {
+  days: number;
+  window_start: string;
+  window_end: string;
+  window_label: string;
+  domain: string | null;
+  team: string | null;
+  mtta: OpsTiming;
+  mttr: OpsTiming;
+  action_rate: OpsActionRate;
+  downtime: OpsDowntime;
+  funnel: OpsFunnel;
+  hygiene: OpsHygiene;
+  daily: OpsDailyPoint[];
+}
+
+// --- checks-as-code (#238; format: docs/checks-as-code-format.md) ---
+export interface BundleCheck {
+  name: string; type: string; column?: string | null; params?: Record<string, unknown>;
+  severity?: Severity; schedule_kind?: "interval" | "cron" | null; schedule_expr?: string | null;
+  status?: "proposed" | "active" | "disabled"; rationale?: string | null;
+}
+export interface BundleDataset { connection: string; schema?: string | null; table: string; checks: BundleCheck[] }
+export interface Bundle { version: 1; datasets: BundleDataset[] }
+export interface PlanError { path: string; message: string }
+export interface PlanFieldChange { before: unknown; after: unknown }
+export interface PlanAction {
+  dataset: string; name: string; check_id: number | null; check_type: string; column: string | null;
+  rename: boolean; previous_name: string | null; changes: Record<string, PlanFieldChange>;
+}
+export interface PlanSummary { creates: number; updates: number; deletes: number }
+export interface PlanOut {
+  plan_hash: string; prune: boolean; creates: PlanAction[]; updates: PlanAction[];
+  deletes: PlanAction[]; errors: PlanError[]; summary: PlanSummary;
+}
+export interface ApplyResultOut { applied: PlanSummary; plan_hash: string }

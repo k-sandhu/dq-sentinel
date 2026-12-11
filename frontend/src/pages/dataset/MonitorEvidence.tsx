@@ -1,5 +1,5 @@
 import { Link } from "react-router";
-import type { Check, Run } from "../../api/types";
+import type { Check, ReconMeasure, ReconRowCountMetrics, Run } from "../../api/types";
 import { fmtDateTime } from "../../lib/format";
 import "./monitorEvidence.css";
 
@@ -38,6 +38,29 @@ function measurement(check: Check, run: Run): Measurement {
     const score = numeric(metrics.score);
     const threshold = numeric(metrics.threshold);
     return { value: score === null ? null : `Score ${score}`, threshold: threshold === null ? null : `Threshold ${threshold}` };
+  }
+  if (check.check_type === "recon_row_count") {
+    // Two-sided evidence: both counts and the gap, never a bare "mismatch" (#230).
+    const m = metrics as Partial<ReconRowCountMetrics>;
+    const a = numeric(m.count_a);
+    const b = numeric(m.count_b);
+    const delta = numeric(m.delta);
+    const failAt = numeric(m.fail_at);
+    const unit = m.threshold_mode === "ratio" ? " (ratio)" : " rows";
+    const nearMiss = m.band === "warn" ? " · near miss" : "";
+    return {
+      value: a === null || b === null ? null : `${a} vs ${b} rows (gap ${delta ?? "?"})${nearMiss}`,
+      threshold: failAt === null ? null : `Fails at a gap of ${failAt}${unit}`,
+    };
+  }
+  if (check.check_type === "recon_aggregate") {
+    const measures = Array.isArray(metrics.measures) ? (metrics.measures as ReconMeasure[]) : null;
+    if (!measures) return { value: null, threshold: null };
+    const out = measures.filter((x) => !x.ok).length;
+    return {
+      value: `${measures.length - out} of ${measures.length} measures reconciled`,
+      threshold: out ? `Out of tolerance: ${measures.filter((x) => !x.ok).map((x) => x.measure).join(", ")}` : "All within tolerance",
+    };
   }
   return { value: null, threshold: null };
 }

@@ -1,4 +1,29 @@
-import type { RcaSession } from "../api/types";
+import type { RcaReport, RcaSession, RcaUpstream } from "../api/types";
+
+/** True when the model produced any structured findings. A report carrying only the
+ *  backend-assembled upstream context renders (and exports) as the markdown narrative. */
+export function hasRcaFindings(report: RcaReport): boolean {
+  const nonEmpty = (v: unknown) => Array.isArray(v) && v.length > 0;
+  return (
+    nonEmpty(report.hypotheses) ||
+    nonEmpty(report.evidence) ||
+    nonEmpty(report.recommended_actions) ||
+    Boolean(report.likely_cause?.trim())
+  );
+}
+
+function upstreamMarkdown(upstream: RcaUpstream[] | undefined): string[] {
+  if (!Array.isArray(upstream) || upstream.length === 0) return [];
+  const lines = ["", "## Upstream", "| Table | Source | Check health | Recent failures |", "|---|---|---|---|"];
+  upstream.forEach((u) => {
+    const health = u.dataset_id ? u.health : "not monitored";
+    const failures = (u.recent_failures ?? [])
+      .map((f) => `${f.status}: ${f.check}${f.at ? ` at ${utcStamp(f.at)}` : ""}`)
+      .join("; ");
+    lines.push(`| ${tableCell(u.table)} | ${tableCell(u.source || "-")} | ${tableCell(health)} | ${tableCell(failures || "none")} |`);
+  });
+  return lines;
+}
 
 function parseUtc(iso: string): Date | null {
   const value = new Date(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);
@@ -22,6 +47,10 @@ function pushIfPresent(lines: string[], value: string | undefined) {
 export function rcaToMarkdown(session: RcaSession): string {
   const report = session.report_json;
   if (!report) return session.report_md;
+  if (!hasRcaFindings(report)) {
+    const extra = upstreamMarkdown(report.upstream);
+    return extra.length ? `${session.report_md}\n${extra.join("\n")}\n` : session.report_md;
+  }
 
   const createdAt = utcStamp(session.created_at);
   const scope = session.check_run_id ? `run #${session.check_run_id}` : "ad-hoc";
@@ -78,6 +107,8 @@ export function rcaToMarkdown(session: RcaSession): string {
       lines.push(`- [${item.kind}] ${item.action}`);
     });
   }
+
+  lines.push(...upstreamMarkdown(report.upstream));
 
   return `${lines.join("\n")}\n`;
 }

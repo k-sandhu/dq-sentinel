@@ -15,6 +15,7 @@ from app.api.serialize import ExceptionRefs, exception_event_out, exception_out
 from app.core.attribution import build_attribution
 from app.core.audit import audit
 from app.core.events import record_event
+from app.core.snooze import lapse_expired
 from app.db import get_db
 from app.models import utcnow
 from app.security import (
@@ -39,6 +40,9 @@ SEVERITY_ORDER = case(
 )
 
 
+_UNSET = object()
+
+
 def _filtered(
     db: Session,
     *,
@@ -53,6 +57,7 @@ def _filtered(
     seen_since: datetime | None = None,
     q: str | None = None,
     current_user: models.User | None = None,
+    visible_ds=_UNSET,
 ) -> SAQuery:
     """Shared filter construction for list / facets / export (#57).
 
@@ -101,8 +106,11 @@ def _filtered(
         )
     # Connection-grant scoping (#159): restrict to exceptions on datasets whose
     # connection the caller may see. None -> unrestricted (admin / zero-grant).
+    # ``visible_ds`` lets a caller issuing several filtered queries resolve the
+    # grant subquery once (perf); omitted -> computed here.
     if current_user is not None:
-        visible_ds = visible_dataset_ids(db, current_user)
+        if visible_ds is _UNSET:
+            visible_ds = visible_dataset_ids(db, current_user)
         if visible_ds is not None:
             query = query.filter(models.ExceptionRecord.dataset_id.in_(visible_ds))
     return query
@@ -163,8 +171,14 @@ def list_exceptions(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
+    # Expired snoozes lapse at read time (#61) so the list is truthful without a
+    # worker sweep. Usually a no-op indexed probe; only commits when it changed rows.
+    if lapse_expired(db, utcnow()):
+        db.commit()
     query = _filtered(db, current_user=user, **filters)
-    total = query.count()
+    # Plain COUNT over the filtered join instead of Query.count()'s
+    # SELECT count(*) FROM (SELECT <every column> ...) wrapper (perf pass 2).
+    total = query.with_entities(func.count(models.ExceptionRecord.id)).scalar() or 0
     limit = min(max(limit, 1), 500)
     excs = _apply_sort(query, sort).offset(offset).limit(limit).all()
     refs = ExceptionRefs(db, excs)  # 3 batched lookups instead of up to 4 per row (perf)
@@ -183,24 +197,61 @@ def exception_facets(
     dimension (standard faceted search) but comes from the SAME filter snapshot as
     the list total — mismatched chip/table counts erode daily-user trust (#57)."""
 
-    def grouped(column, *, drop: str) -> dict:
-        f = {**filters, drop: None}
-        rows = (
-            _filtered(db, current_user=user, **f)
-            .with_entities(column, func.count(models.ExceptionRecord.id))
-            .group_by(column)
-            .all()
-        )
-        return {str(k): int(v) for k, v in rows if k is not None}
+    # Grant visibility is resolved ONCE and reused by both queries below.
+    visible = visible_dataset_ids(db, user)
 
-    status = grouped(models.ExceptionRecord.status, drop="status")
-    severity = grouped(models.Check.severity, drop="severity")
-    check_type = grouped(models.Check.check_type, drop="check_type")
+    # status / severity / check_type facets + total from ONE grouped query (perf
+    # pass 2: was four scans + a COUNT(*) subquery). The base filter drops all
+    # three faceted dimensions; each facet then re-applies the OTHER two in
+    # Python over the (status, severity, check_type) cube — a few hundred rows
+    # at most — so every facet still excludes only its OWN dimension, and the
+    # total (all three applied) is exactly the list endpoint's COUNT. Python
+    # matching mirrors the SQL: IN/== on exact strings, NULL never matches.
+    status_f, severity_f, type_f = filters["status"], filters["severity"], filters["check_type"]
+    cube = (
+        _filtered(
+            db,
+            current_user=user,
+            visible_ds=visible,
+            **{**filters, "status": None, "severity": None, "check_type": None},
+        )
+        .with_entities(
+            models.ExceptionRecord.status,
+            models.Check.severity,
+            models.Check.check_type,
+            func.count(models.ExceptionRecord.id),
+        )
+        .group_by(models.ExceptionRecord.status, models.Check.severity, models.Check.check_type)
+        .all()
+    )
+
+    def keep(value, wanted, *, multi: bool) -> bool:
+        if not wanted:  # same truthiness test as _filtered: empty == unfiltered
+            return True
+        return value is not None and (value in wanted if multi else value == wanted)
+
+    status: dict[str, int] = {}
+    severity: dict[str, int] = {}
+    check_type: dict[str, int] = {}
+    total = 0
+    for st, sev, ctype, n in cube:
+        n = int(n)
+        st_ok = keep(st, status_f, multi=True)
+        sev_ok = keep(sev, severity_f, multi=True)
+        type_ok = keep(ctype, type_f, multi=False)
+        if sev_ok and type_ok and st is not None:
+            status[str(st)] = status.get(str(st), 0) + n
+        if st_ok and type_ok and sev is not None:
+            severity[str(sev)] = severity.get(str(sev), 0) + n
+        if st_ok and sev_ok and ctype is not None:
+            check_type[str(ctype)] = check_type.get(str(ctype), 0) + n
+        if st_ok and sev_ok and type_ok:
+            total += n
 
     # Datasets facet: count by dataset, top 20 by count. (No own-dimension to
     # drop here — dataset filtering is by id and rarely multi-select in v1.)
     ds_rows = (
-        _filtered(db, current_user=user, **filters)
+        _filtered(db, current_user=user, visible_ds=visible, **filters)
         .with_entities(
             models.ExceptionRecord.dataset_id,
             models.Dataset.table_name,
@@ -215,7 +266,6 @@ def exception_facets(
     datasets = [
         schemas.FacetEntry(id=int(did), name=name or "", count=int(c)) for did, name, c in ds_rows
     ]
-    total = _filtered(db, current_user=user, **filters).count()
     return schemas.ExceptionFacets(
         status=status, severity=severity, check_type=check_type, datasets=datasets, total=total
     )
@@ -412,6 +462,8 @@ def triage(
     # 422 if the body would do nothing.
     if body.status is None and not body.note and body.assigned_to_id is None and not body.clear_assignee:
         raise HTTPException(422, "Nothing to do: provide a status, note, or assignment change")
+    if body.snooze_hours is not None and body.status != "muted":
+        raise HTTPException(422, "snooze_hours requires status='muted'")
     # Validate a new assignee references an active user (deactivated users keep
     # existing assignments but cannot receive new ones).
     if body.assigned_to_id is not None:
@@ -460,6 +512,14 @@ def triage(
             )
 
     now = utcnow()
+    # Prior state, read under the row lock, returned so the UI can offer a real Undo
+    # that re-applies it through this same endpoint (#212) — every undo step is then
+    # an ordinary audited status ExceptionEvent, nothing is rewritten.
+    previous_status = {e.id: e.status for e in excs}
+    # Lapse any expired snoozes in this batch first (#61) — keeps the API truthful
+    # for worker-less deployments and gives the event trail its "snooze expired".
+    lapse_expired(db, now, ids=[e.id for e in excs])
+    snooze_until = now + timedelta(hours=body.snooze_hours) if body.snooze_hours else None
     for e in excs:
         touched = False
         note_recorded = False  # the note reaches the history exactly once (#272)
@@ -473,6 +533,18 @@ def triage(
             )
             touched = True
             note_recorded = bool(body.note)  # carried by the transition itself
+        # Snooze bookkeeping (#61): any status write resets it; a muted+snooze_hours
+        # write (re)sets the expiry, even when the row was already muted.
+        if body.status is not None:
+            new_until = snooze_until if body.status == "muted" else None
+            if new_until != e.snoozed_until:
+                e.snoozed_until = new_until
+                if new_until is not None:
+                    record_event(
+                        db, e, "system", user_id=user.id,
+                        comment=f"snoozed until {new_until:%Y-%m-%d %H:%M} UTC ({body.snooze_hours}h)",
+                    )
+                touched = True
         # Assignment change (+ event); assignee name goes in the comment.
         if body.assigned_to_id is not None:
             e.assigned_to_id = body.assigned_to_id
@@ -501,10 +573,16 @@ def triage(
             e.marked_at = now
             e.version = (e.version or 1) + 1  # optimistic-concurrency bump (#156)
     # One audit row per batch (#30); ExceptionEvent has the per-row record (#56).
-    audit(db, user, "exception.triage", "exception", None, count=len(excs), status=body.status)
+    audit(
+        db, user, "exception.triage", "exception", None, count=len(excs), status=body.status,
+        snooze_hours=body.snooze_hours,
+    )
     db.commit()
     refs = ExceptionRefs(db, excs)  # bulk triage returns up to 1000 rows (perf)
-    return [exception_out(db, e, refs) for e in excs]
+    out = [exception_out(db, e, refs) for e in excs]
+    for row in out:
+        row.previous_status = previous_status[row.id]
+    return out
 
 
 def _display_name_for(db: Session, user_id: int) -> str:

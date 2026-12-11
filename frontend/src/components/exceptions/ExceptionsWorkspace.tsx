@@ -8,17 +8,18 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
-import { api } from "../../api/client";
+import { api, ApiError } from "../../api/client";
 import { qk } from "../../api/queryKeys";
 import type { Assignee, ExceptionFacets, ExceptionPage, ExceptionRecord } from "../../api/types";
 import { canEdit, useAuth } from "../../auth";
+import { useConfirm } from "../confirm";
 import BulkBar from "./BulkBar";
 import DetailPanel from "./DetailPanel";
 import ExceptionTable from "./ExceptionTable";
 import FilterBar from "./FilterBar";
 import SavedViews from "./SavedViews";
 import ShortcutsHelp from "./ShortcutsHelp";
-import { PAGE_SIZE, SELECTION_CAP, parseFilters, toApiParams } from "./shared";
+import { CONFIRM_THRESHOLD, CONFLICT_MESSAGE, PAGE_SIZE, SELECTION_CAP, parseFilters, toApiParams } from "./shared";
 import type { WorkspaceFilters } from "./shared";
 
 interface TriagePayload {
@@ -26,6 +27,80 @@ interface TriagePayload {
   note?: string;
   assigned_to_id?: number | null;
   clear_assignee?: boolean;
+  /** With status "muted": snooze for this many hours, then lapse to open (#61). */
+  snooze_hours?: number;
+}
+
+interface ToastState {
+  message: string;
+  action?: { label: string; run: () => void };
+}
+
+const STATUS_VERB: Record<string, string> = {
+  acknowledged: "Acknowledge",
+  expected: "Mark expected",
+  resolved: "Resolve",
+  muted: "Mute",
+  open: "Reopen",
+};
+
+function conflictIdsOf(err: unknown): number[] | null {
+  if (!(err instanceof ApiError) || err.status !== 409) return null;
+  const ids = (err.detail as { conflict_ids?: unknown } | undefined)?.conflict_ids;
+  return Array.isArray(ids) ? ids.map(Number) : null;
+}
+
+/**
+ * Undo a status triage (#212) by re-applying each row's PRIOR status (as the server
+ * reported it under the row lock) through the normal triage endpoint — one call per
+ * distinct prior status, so every step is an ordinary audited ExceptionEvent.
+ *
+ * Each call carries the versions the original triage returned: a row someone changed
+ * since 409s, is dropped, and the rest are retried — a teammate's newer decision is
+ * never clobbered, and the caller is told exactly how many were left alone.
+ */
+export async function undoStatusTriage(
+  rows: readonly ExceptionRecord[],
+): Promise<{ restored: number; skipped: number; error: string | null }> {
+  const groups = new Map<string, ExceptionRecord[]>();
+  for (const r of rows) {
+    if (!r.previous_status || r.previous_status === r.status) continue; // not changed by us
+    const g = groups.get(r.previous_status);
+    if (g) g.push(r);
+    else groups.set(r.previous_status, [r]);
+  }
+  let restored = 0;
+  let skipped = 0;
+  for (const [status, group] of groups) {
+    let pending = group;
+    // Bounded retries: each 409 removes at least one row from `pending`.
+    for (let attempt = 0; pending.length > 0 && attempt < 5; attempt++) {
+      try {
+        const res = await api.post<ExceptionRecord[]>("/exceptions/triage", {
+          ids: pending.map((r) => r.id),
+          status,
+          expected_versions: Object.fromEntries(pending.map((r) => [r.id, r.version])),
+        });
+        restored += res.length;
+        skipped += pending.length - res.length; // no longer visible to this user
+        pending = [];
+      } catch (e) {
+        const conflicts = conflictIdsOf(e);
+        if (conflicts && conflicts.length > 0) {
+          const c = new Set(conflicts);
+          skipped += pending.filter((r) => c.has(r.id)).length;
+          pending = pending.filter((r) => !c.has(r.id));
+        } else if (e instanceof ApiError && e.status === 404) {
+          skipped += pending.length; // every remaining row is gone/out of scope
+          pending = [];
+        } else {
+          return { restored, skipped, error: e instanceof Error ? e.message : "Undo failed" };
+        }
+      }
+    }
+    skipped += pending.length; // retry budget exhausted (constant churn) — be honest
+  }
+  return { restored, skipped, error: null };
 }
 
 /**
@@ -71,16 +146,39 @@ export default function ExceptionsWorkspace({
   // set synchronously instead of a stale closure or a lagging effect.
   const [selected, setSelectedState] = useState<Set<number>>(new Set());
   const selectedRef = useRef<Set<number>>(selected);
+  // Optimistic concurrency (#166): the row `version` each selected id had when
+  // the analyst selected it — sent as `expected_versions` so a teammate's
+  // concurrent triage 409s instead of being silently overwritten. Captured at
+  // selection time because selection survives paging (the row may no longer be
+  // on screen when the bulk action fires).
+  const selectionVersions = useRef<Map<number, number>>(new Map());
+  const itemsRef = useRef<ExceptionRecord[]>([]);
   const setSelected = useCallback(
     (next: Set<number> | ((cur: Set<number>) => Set<number>)) => {
       const value = typeof next === "function" ? next(selectedRef.current) : next;
+      const versions = selectionVersions.current;
+      for (const id of [...versions.keys()]) if (!value.has(id)) versions.delete(id);
+      for (const id of value) {
+        if (versions.has(id)) continue;
+        const row = itemsRef.current.find((r) => r.id === id);
+        if (row) versions.set(id, row.version);
+      }
       selectedRef.current = value;
       setSelectedState(value);
     },
     [],
   );
   const [focusedId, setFocusedId] = useState<number | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToastState] = useState<ToastState | null>(null);
+  const [toastPaused, setToastPaused] = useState(false);
+  const showToast = useCallback((message: string, action?: ToastState["action"]) => {
+    setToastState({ message, action });
+  }, []);
+  const dismissToast = useCallback(() => {
+    setToastState(null);
+    setToastPaused(false);
+  }, []);
+  const confirm = useConfirm();
   const [helpOpen, setHelpOpen] = useState(false);
   const rowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
   const lastFocusedRow = useRef<HTMLElement | null>(null);
@@ -116,6 +214,7 @@ export default function ExceptionsWorkspace({
   });
 
   const items = useMemo(() => list.data?.items ?? [], [list.data]);
+  itemsRef.current = items;
   const total = list.data?.total ?? 0;
   const openExc = filters.sel != null ? items.find((e) => e.id === filters.sel) ?? null : null;
 
@@ -201,19 +300,73 @@ export default function ExceptionsWorkspace({
       setSelected(next);
       // Never shrink the selection silently — say what left.
       const msg = `${dropped} triaged row${dropped === 1 ? "" : "s"} left this view — deselected`;
-      setToast((prev) => (prev ? `${prev} · ${msg}` : msg));
+      // Append (keeping any Undo action) rather than replace the triage toast.
+      setToastState((prev) => (prev ? { ...prev, message: `${prev.message} · ${msg}` } : { message: msg }));
     },
     [qc, setSelected],
   );
 
+  // `expected_versions` for a triage of `ids`: the selection-time version, else
+  // the version of the row as currently rendered (panel / focused-row triage).
+  // The backend rejects a partial map (fail-closed), so if any id's version is
+  // unknown we omit the field rather than send an incomplete one.
+  const expectedVersionsFor = useCallback((ids: number[]): Record<number, number> | undefined => {
+    const out: Record<number, number> = {};
+    for (const id of ids) {
+      const v = selectionVersions.current.get(id) ?? itemsRef.current.find((r) => r.id === id)?.version;
+      if (v == null) return undefined;
+      out[id] = v;
+    }
+    return out;
+  }, []);
+
+  // After a 409 the stale rows refetch; re-capture the selected rows' versions
+  // from the fresh pages so the analyst's retry isn't rejected forever.
+  const refreshAfterConflict = useCallback(async () => {
+    await qc.invalidateQueries({ queryKey: qk.exceptions.all });
+    void qc.invalidateQueries({ queryKey: qk.exceptionEvents.all });
+    for (const [, page] of qc.getQueriesData<ExceptionPage>({ queryKey: qk.exceptions.all })) {
+      for (const row of page?.items ?? []) {
+        if (selectionVersions.current.has(row.id)) selectionVersions.current.set(row.id, row.version);
+      }
+    }
+  }, [qc]);
+
   // ----- the one triage mutation (panel, bulk bar, and keyboard share it) -----
   const triage = useMutation({
-    mutationFn: ({ ids, payload }: { ids: number[]; payload: TriagePayload }) =>
-      api.post<ExceptionRecord[]>("/exceptions/triage", { ids, ...payload }),
-    onSuccess: (returned, { ids }) => {
+    mutationFn: ({
+      ids,
+      payload,
+      expectedVersions,
+    }: {
+      ids: number[];
+      payload: TriagePayload;
+      expectedVersions?: Record<number, number>;
+    }) =>
+      api.post<ExceptionRecord[]>("/exceptions/triage", {
+        ids,
+        ...payload,
+        ...(expectedVersions ? { expected_versions: expectedVersions } : {}),
+      }),
+    onSuccess: (returned, { ids, payload }) => {
       // If fewer came back than requested, someone else already triaged some.
-      if (returned.length < ids.length) {
-        setToast(`${ids.length - returned.length} already triaged by someone else`);
+      const missing =
+        returned.length < ids.length ? `${ids.length - returned.length} already triaged by someone else` : null;
+      if (payload.status) {
+        // Feedback + Undo (#212): explain why rows vanished, and offer a real revert.
+        // Only rows this request actually moved are undoable (an already-muted row
+        // re-muted is not "ours" to restore).
+        const changed = returned.filter((r) => r.previous_status && r.previous_status !== r.status);
+        // An older server omits previous_status: still say what happened, just no Undo.
+        const known = returned.some((r) => r.previous_status != null);
+        const parts = [`${known ? changed.length : returned.length} marked ${payload.status}`];
+        if (missing) parts.push(missing);
+        showToast(
+          parts.join(" · "),
+          changed.length > 0 ? { label: "Undo", run: () => undo.mutate(changed) } : undefined,
+        );
+      } else if (missing) {
+        showToast(missing);
       }
       qc.invalidateQueries({ queryKey: qk.exceptionsFacets.all });
       qc.invalidateQueries({ queryKey: qk.exceptionViewCounts.all });
@@ -228,15 +381,62 @@ export default function ExceptionsWorkspace({
         /* refetch failed: the list is stale too, so keep the selection as-is */
       });
     },
-    onError: (e) => setToast(e instanceof Error ? e.message : "Triage failed"),
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) {
+        // Whole-payload-stale (distinct from the partial-success toast above):
+        // say what happened and what we did about it, then refetch.
+        showToast(CONFLICT_MESSAGE);
+        void refreshAfterConflict().catch(() => {
+          /* refetch failed: the list error box reports it */
+        });
+        return;
+      }
+      showToast(e instanceof Error ? e.message : "Triage failed");
+    },
+  });
+
+  // Undo is a forward server-side change (no undo-of-undo); it reports partial
+  // success honestly when rows were re-triaged by someone else in the meantime.
+  const undo = useMutation({
+    mutationFn: (rows: ExceptionRecord[]) => undoStatusTriage(rows),
+    onMutate: () => dismissToast(),
+    onSuccess: ({ restored, skipped, error }) => {
+      const parts = [`Restored ${restored}`];
+      if (skipped) parts.push(`${skipped} changed since and ${skipped === 1 ? "was" : "were"} left as-is`);
+      if (error) parts.push(`undo stopped: ${error}`);
+      showToast(parts.join(" · "));
+    },
+    onError: (e) => showToast(e instanceof Error ? e.message : "Undo failed"),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: qk.exceptions.all });
+      qc.invalidateQueries({ queryKey: qk.exceptionsFacets.all });
+      qc.invalidateQueries({ queryKey: qk.exceptionViewCounts.all });
+      qc.invalidateQueries({ queryKey: qk.dashboard.all });
+      qc.invalidateQueries({ queryKey: qk.datasets.all });
+    },
   });
 
   const doTriage = useCallback(
-    (ids: number[], payload: TriagePayload) => {
+    async (ids: number[], payload: TriagePayload, opts?: { onSuccess?: () => void }) => {
       if (!editable || ids.length === 0) return;
-      triage.mutate({ ids, payload });
+      // Large status changes ask first (#212); every path (bulk bar, keyboard, panel)
+      // funnels through here, so none applies hundreds of statuses silently.
+      if (payload.status && ids.length > CONFIRM_THRESHOLD) {
+        const verb = STATUS_VERB[payload.status] ?? `Mark ${payload.status}`;
+        const ok = await confirm({
+          title: `${verb} ${ids.length} exceptions?`,
+          body: `This changes the status of ${ids.length} exceptions. You can undo it from the notice that follows.`,
+          confirmLabel: verb,
+        });
+        if (!ok) return;
+      }
+      // expected_versions (#166): a stale selection is rejected with 409, not applied.
+      triage.mutate(
+        { ids, payload, expectedVersions: expectedVersionsFor(ids) },
+        opts?.onSuccess ? { onSuccess: () => opts.onSuccess?.() } : undefined,
+      );
     },
-    [editable, triage],
+    [editable, triage, confirm, expectedVersionsFor],
   );
 
   // Bulk/keyboard apply to the current selection if non-empty, else focused row.
@@ -257,12 +457,13 @@ export default function ExceptionsWorkspace({
 
   const closePanel = useCallback(() => update({ sel: null }), [update]);
 
-  // Toast auto-dismiss.
+  // Toast auto-dismiss: 4s plain, 8s when it carries an action; paused while the
+  // pointer or keyboard focus is on it (a timed-only Undo is inaccessible).
   useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 4000);
+    if (!toast || toastPaused) return;
+    const t = setTimeout(dismissToast, toast.action ? 8000 : 4000);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [toast, toastPaused, dismissToast]);
 
   // Keep a valid focused row as the page changes.
   useEffect(() => {
@@ -333,7 +534,7 @@ export default function ExceptionsWorkspace({
         const ids = targetIds();
         if (ids.length) {
           e.preventDefault();
-          doTriage(ids, { status: letterStatus[e.key] });
+          void doTriage(ids, { status: letterStatus[e.key] });
         }
         return;
       }
@@ -341,7 +542,7 @@ export default function ExceptionsWorkspace({
         const ids = targetIds();
         if (ids.length) {
           e.preventDefault();
-          doTriage(ids, { assigned_to_id: user.id });
+          void doTriage(ids, { assigned_to_id: user.id });
         }
       }
     }
@@ -362,7 +563,7 @@ export default function ExceptionsWorkspace({
           exportUrl={apiParams}
           update={update}
           clearAll={clearAll}
-          onError={(message) => setToast(message)}
+          onError={(message) => showToast(message)}
         />
         {(list.error || facetsQ.error) && (
           <div className="error-box">
@@ -409,8 +610,27 @@ export default function ExceptionsWorkspace({
       )}
 
       {toast && (
-        <div className="xw-toast" role="status">
-          {toast}
+        <div
+          className="xw-toast"
+          role="status"
+          onMouseEnter={() => setToastPaused(true)}
+          onMouseLeave={() => setToastPaused(false)}
+          onFocus={() => setToastPaused(true)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setToastPaused(false);
+          }}
+        >
+          <span>{toast.message}</span>
+          {toast.action && (
+            <button type="button" className="xw-toast-action" onClick={toast.action.run} disabled={undo.isPending}>
+              {toast.action.label}
+            </button>
+          )}
+          {toast.action && (
+            <button type="button" className="xw-toast-dismiss" aria-label="Dismiss notice" onClick={dismissToast}>
+              ×
+            </button>
+          )}
         </div>
       )}
       {helpOpen && <ShortcutsHelp onClose={() => setHelpOpen(false)} />}

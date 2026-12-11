@@ -1,9 +1,11 @@
 """Authenticated incident lifecycle APIs."""
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import String, cast, func, or_
 from sqlalchemy.orm import Session
 
 from app import models, schemas
+from app.api._filters import LIKE_ESCAPE, contains_pattern
 from app.core.incidents import acknowledge_incident, resolve_incident
 from app.db import get_db
 from app.security import (
@@ -79,6 +81,7 @@ def list_incidents(
     dataset_id: int | None = None,
     check_id: int | None = None,
     severity: str | None = None,
+    q: str = Query("", max_length=200),
     limit: int = 50,
     offset: int = 0,
     db: Session = Depends(get_db),
@@ -96,6 +99,28 @@ def list_incidents(
         query = query.filter(models.Incident.check_id == check_id)
     if severity:
         query = query.filter(models.Incident.severity == severity)
+    needle_text = q.strip()
+    if needle_text:
+        # Server-side search (#210): the client used to filter only the fetched page of
+        # 25, so an incident on page 2 read as "not found" and the pager counted the
+        # unfiltered page. Applied as an extra AND over the grant-scoped query above, so
+        # a search term narrows visibility and can never widen it. lower()+LIKE (not
+        # ILIKE) keeps matching identical on SQLite and PostgreSQL; contains_pattern
+        # escapes %/_ so a pasted dedup key matches literally.
+        needle = contains_pattern(needle_text.lower())
+        check_ids = db.query(models.Check.id).filter(
+            func.lower(models.Check.name).like(needle, escape=LIKE_ESCAPE)
+        )
+        query = query.filter(
+            or_(
+                func.lower(models.Incident.title).like(needle, escape=LIKE_ESCAPE),
+                func.lower(models.Incident.dedupe_key).like(needle, escape=LIKE_ESCAPE),
+                func.lower(cast(models.Incident.external_refs, String)).like(
+                    needle, escape=LIKE_ESCAPE
+                ),
+                models.Incident.check_id.in_(check_ids),
+            )
+        )
     response.headers["X-Total-Count"] = str(query.count())
     incidents = (
         query.order_by(models.Incident.last_seen_at.desc(), models.Incident.id.desc())
@@ -103,7 +128,33 @@ def list_incidents(
         .limit(min(max(limit, 1), 200))
         .all()
     )
-    return [_incident_out(db, incident) for incident in incidents]
+    return _incident_outs(db, incidents)
+
+
+def _incident_outs(db: Session, incidents: list[models.Incident]) -> list[schemas.IncidentOut]:
+    """Serialize a page with two IN(...) name lookups instead of a dataset + check
+    fetch per row (perf: a 50-row page cost ~100 extra queries). Same display
+    fields as ``_incident_out``."""
+    ds_ids = {i.dataset_id for i in incidents}
+    check_ids = {i.check_id for i in incidents}
+    ds_names = {
+        did: display or table
+        for did, display, table in db.query(
+            models.Dataset.id, models.Dataset.display_name, models.Dataset.table_name
+        ).filter(models.Dataset.id.in_(ds_ids))
+    } if ds_ids else {}
+    check_names = dict(
+        db.query(models.Check.id, models.Check.name).filter(models.Check.id.in_(check_ids))
+    ) if check_ids else {}
+    outs = []
+    for incident in incidents:
+        out = schemas.IncidentOut.model_validate(incident)
+        if incident.dataset_id in ds_names:
+            out.dataset_name = ds_names[incident.dataset_id]
+        if incident.check_id in check_names:
+            out.check_name = check_names[incident.check_id]
+        outs.append(out)
+    return outs
 
 
 @router.get("/{incident_id}", response_model=schemas.IncidentDetailOut)

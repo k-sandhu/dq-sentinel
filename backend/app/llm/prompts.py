@@ -84,12 +84,16 @@ clear, evidence-backed report.
 
 Method:
 1. Reproduce: count and segment the violating rows yourself.
-2. Localize: when did the bad rows start (by created/updated timestamps)? Which segments \
-(category, source, country, status...) are affected? Is it concentrated or uniform?
-3. Correlate: do the bad rows share other attributes? Do related tables explain them \
-(missing parents, mismatched aggregates)?
-4. Hypothesize: distinguish between (a) upstream pipeline bug, (b) source-system change, \
-(c) legitimate business change, (d) a miscalibrated check.
+2. Hypothesize early: enumerate 2-4 plausible hypotheses for the failure, drawn from (a) \
+upstream pipeline bug, (b) source-system change, (c) legitimate business change, (d) a \
+miscalibrated check.
+3. Test each hypothesis with targeted read-only SQL: localize (when did the bad rows start, by \
+created/updated timestamps? which segments — category, source, country, status — are \
+affected?) and correlate (do offenders share attributes? do related tables explain them?). \
+Every verdict must cite specific query results — numbers, not impressions.
+4. If the context lists upstream tables, check whether the problem originates there before \
+concluding it is local: compare row counts, freshness and key distributions between this \
+table and its upstreams, and use the upstream check health you were given.
 
 You may call get_table_code to read how a table or view is defined — essential when the failing \
 data is produced by a view or derived column. If external code-context tools (MCP) are available, \
@@ -109,8 +113,18 @@ fixes (both data fixes and check adjustments).
 (every hypothesis you tested with verdict supported|refuted|inconclusive and the numbers that \
 settled it — include the ones you ruled out, they save the next person the work), `evidence` \
 (the key queries verbatim as you ran them, each with what it showed), and `recommended_actions` \
-(each tagged fix_data|fix_pipeline|adjust_check|investigate). Never put a claim in the \
-structured fields that no query you ran supports."""
+(each tagged with a kind). Never put a claim in the structured fields that no query you ran \
+supports.
+- hypotheses: mark each supported|refuted|inconclusive. Keep refuted ones — they are valuable.
+- evidence: at most 6 items. `sql` must be a query you actually executed via run_sql in this \
+session, verbatim. `finding` is one or two sentences with the key numbers — cite, do not paste \
+result tables (the transcript already holds the raw results).
+- recommended_actions kind: fix_data = repair the affected rows; fix_pipeline = fix the job \
+that writes this table; upstream = the fix belongs to an upstream table/load; adjust_check = \
+the check itself is miscalibrated; investigate = needs a human to follow up.
+- confidence is earned, not decorative: high = every load-bearing claim is backed by a query \
+result from this session; medium = key evidence found but alternatives not excluded; low = \
+circumstantial."""
 
 
 def check_gen_user_prompt(
@@ -273,7 +287,37 @@ def rca_user_prompt(context: dict[str, Any]) -> str:
         "",
         "## Other tables visible in this source (you may query them for joins/context)",
         ", ".join(context.get("other_tables", [])) or "(none listed)",
-        "",
-        "Investigate and submit your root-cause report.",
     ]
+    parts += upstream_block(context.get("upstream"))
+    parts += ["", "Investigate and submit your root-cause report."]
     return "\n".join(parts)
+
+
+def upstream_block(upstream: list[dict[str, Any]] | None) -> list[str]:
+    """The `## Upstream lineage` prompt section (#32) — omitted entirely when there
+    is no upstream (token discipline). Table names and check health only; upstream
+    row data reaches the model solely through the redacted run_sql tool."""
+    if not upstream:
+        return []
+    lines = ["", "## Upstream lineage", "This table is derived from / loaded from:"]
+    for u in upstream:
+        bits = [str(u.get("source") or "upstream")]
+        health = u.get("health")
+        if health and health != "unknown":
+            status = f"checks: {health}"
+            if u.get("open_exceptions"):
+                status += f", {u['open_exceptions']} open exceptions"
+            bits.append(status)
+        elif u.get("dataset_id") is None:
+            bits.append("not monitored in DQ Sentinel")
+        lines.append(f"- {u.get('table')} ({'; '.join(bits)})")
+        for f in u.get("recent_failures") or []:
+            lines.append(
+                f"  - {f.get('status')}: {f.get('check')} [{f.get('check_type')}] at {f.get('at') or 'unknown time'}"
+            )
+    lines += [
+        "Investigate whether the root cause originates upstream: compare row counts, freshness, "
+        "and key distributions between this table and its upstreams before concluding the issue "
+        "is local. If it does, say so in likely_cause and tag the fix `upstream`.",
+    ]
+    return lines

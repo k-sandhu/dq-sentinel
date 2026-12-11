@@ -21,6 +21,7 @@ from app.connectors.sa import Connector, Sample
 from app.connectors.safety import guard_sql
 from app.core import ml
 from app.core.profiler import jsonable
+from app.core.thresholds import SELF_JUDGED_TYPES, validate_threshold_params
 
 
 @dataclass
@@ -78,14 +79,25 @@ def _truncate_row(row: dict[str, Any], max_str: int = 200) -> dict[str, Any]:
 def _sample_where(ctx: CheckContext, where: str, params: dict[str, Any] | None = None) -> CheckResult:
     """Count + sample rows matching a violation WHERE clause."""
     settings = get_settings()
-    count = int(ctx.connector.scalar(f"SELECT COUNT(*) FROM {ctx.ref} WHERE {where}", params) or 0)
+    # Violation count and table total from ONE scan: `CASE WHEN p THEN 1` counts
+    # exactly the rows `WHERE p` keeps (TRUE only; FALSE/UNKNOWN fall to ELSE 0),
+    # so this matches the former COUNT(*) ... WHERE p + separate COUNT(*) pair.
+    # No select-list aliases (results are read by position): ClickHouse resolves an
+    # alias ahead of a same-named column anywhere in the query, so `AS total` made
+    # a check on a column named "total" aggregate over COUNT(*) itself.
+    agg = ctx.connector.run_select(
+        f"SELECT COUNT(*), "
+        f"COALESCE(SUM(CASE WHEN {where} THEN 1 ELSE 0 END), 0) "
+        f"FROM {ctx.ref}",
+        params,
+    )
+    total, count = (int(agg.rows[0][0] or 0), int(agg.rows[0][1] or 0)) if agg.rows else (0, 0)
     rows: list[dict[str, Any]] = []
     if count:
         res = ctx.connector.run_select(
             f"SELECT * FROM {ctx.ref} WHERE {where}", params, limit=settings.exception_sample_rows
         )
         rows = [_truncate_row(dict(zip(res.columns, r, strict=False))) for r in res.rows]
-    total = int(ctx.connector.scalar(f"SELECT COUNT(*) FROM {ctx.ref}") or 0)
     return CheckResult(
         violation_count=count,
         rows_evaluated=total,
@@ -1642,6 +1654,286 @@ def _run_schema_change(ctx: CheckContext) -> CheckResult:
     )
 
 
+# ---------------------------------------------------------------- relational (W6, #336)
+# composite_unique / referential_integrity / aggregate_rule. Every identifier that
+# reaches SQL is resolved against the live catalog first (so a typo is a clear error,
+# not a driver error) and then quoted through the dialect's identifier preparer — never
+# interpolated raw. Row-value `(a, b) IN (...)` is avoided because SQL Server lacks it.
+
+_AGGREGATES = ("sum", "avg", "min", "max", "count", "count_distinct")
+
+
+def _str_list(raw: Any, what: str) -> list[str]:
+    """Normalise a list-of-identifiers param (the UI sends a list; YAML/API may send
+    a comma-separated string). Rejects blanks and duplicates."""
+    if isinstance(raw, str):
+        raw = [p for p in (s.strip() for s in raw.split(",")) if p]
+    if not isinstance(raw, list) or not raw or not all(isinstance(v, str) and v.strip() for v in raw):
+        raise ValueError(f"{what} must be a non-empty list of column names")
+    out = [v.strip() for v in raw]
+    if len({v.lower() for v in out}) != len(out):
+        raise ValueError(f"{what} contains duplicate column names")
+    return out
+
+
+def _resolve_columns(connector: Connector, table: str, schema: str | None, names: list[str]) -> list[str]:
+    """Map requested column names onto the table's real columns (exact match first,
+    then case-insensitive). Raises ValueError naming what is missing."""
+    where = f"{schema}.{table}" if schema else table
+    try:
+        actual = [c["name"] for c in connector.get_columns(table, schema)]
+    except Exception as exc:  # noqa: BLE001 - NoSuchTableError and driver variants
+        raise ValueError(f"Table '{where}' was not found on this connection") from exc
+    if not actual:
+        raise ValueError(f"Table '{where}' was not found on this connection")
+    by_lower: dict[str, str] = {}
+    for a in actual:
+        by_lower.setdefault(a.lower(), a)
+    resolved: list[str] = []
+    missing: list[str] = []
+    for n in names:
+        if n in actual:
+            resolved.append(n)
+        elif n.lower() in by_lower:
+            resolved.append(by_lower[n.lower()])
+        else:
+            missing.append(n)
+    if missing:
+        raise ValueError(f"Column(s) {', '.join(missing)} not found in '{where}'")
+    return resolved
+
+
+def _key_repr(row: dict[str, Any], cols: list[str]) -> str:
+    return ", ".join(f"{c}={row.get(c)!r}" for c in cols)
+
+
+def _null_key_predicate(quoted: list[str], alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return " OR ".join(f"{prefix}{c} IS NULL" for c in quoted)
+
+
+def _run_composite_unique(ctx: CheckContext) -> CheckResult:
+    settings = get_settings()
+    cols = _resolve_columns(
+        ctx.connector, ctx.table, ctx.schema, _str_list(ctx.params.get("columns"), "composite_unique 'columns'")
+    )
+    if len(cols) < 2:
+        raise ValueError("composite_unique needs at least two columns (use 'unique' for one)")
+    ignore_nulls = _bool_param(ctx.params.get("ignore_nulls"), True)
+    q = [ctx.connector.quote(c) for c in cols]
+    key = ", ".join(q)
+    any_null = _null_key_predicate(q)
+    # SQL UNIQUE semantics by default: a key with any NULL part is never a duplicate.
+    # With ignore_nulls=false GROUP BY treats NULLs as equal, so they do collide.
+    nn_where = f"WHERE NOT ({any_null}) " if ignore_nulls else ""
+    dup_sql = f"SELECT {key}, COUNT(*) AS dq_n FROM {ctx.ref} {nn_where}GROUP BY {key} HAVING COUNT(*) > 1"
+    agg = ctx.connector.run_select(
+        f"SELECT COUNT(*) AS dq_groups, COALESCE(SUM(dq_n), 0) AS dq_rows FROM ({dup_sql}) AS d"
+    )
+    groups, dup_rows = (int(agg.rows[0][0] or 0), int(agg.rows[0][1] or 0)) if agg.rows else (0, 0)
+    totals = ctx.connector.run_select(
+        f"SELECT COUNT(*) AS dq_total, "
+        f"COALESCE(SUM(CASE WHEN {any_null} THEN 1 ELSE 0 END), 0) AS dq_null_keys FROM {ctx.ref}"
+    )
+    total, null_keys = (int(totals.rows[0][0] or 0), int(totals.rows[0][1] or 0)) if totals.rows else (0, 0)
+    rows: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    if groups:
+        # Join back to the 10 largest groups with NULL-safe equality, so a NULL-bearing
+        # duplicate key (ignore_nulls=false) still finds its rows.
+        on = " AND ".join(f"(t.{c} = d.{c} OR (t.{c} IS NULL AND d.{c} IS NULL))" for c in q)
+        res = ctx.connector.run_select(
+            f"SELECT t.* FROM {ctx.ref} AS t JOIN "
+            f"(SELECT {key} FROM ({dup_sql}) AS g ORDER BY dq_n DESC LIMIT 10) AS d ON {on}",
+            limit=settings.exception_sample_rows,
+        )
+        rows = [_truncate_row(dict(zip(res.columns, r, strict=False))) for r in res.rows]
+        reasons = [f"duplicate key ({_key_repr(row, cols)})" for row in rows]
+    detail = f"{groups} key combination(s) of ({', '.join(cols)}) appear more than once" if groups else ""
+    if ignore_nulls and null_keys:
+        detail = (detail + "; " if detail else "") + f"{null_keys} row(s) with a NULL key part not compared"
+    return CheckResult(
+        violation_count=dup_rows - groups,  # surplus rows, exactly as `unique` counts
+        rows_evaluated=total,
+        sample_rows=rows,
+        reasons=reasons,
+        metrics={
+            "duplicate_groups": groups,
+            "duplicated_rows": dup_rows,
+            "row_count": total,
+            "null_key_rows": null_keys,
+            "ignore_nulls": ignore_nulls,
+        },
+        detail=detail,
+    )
+
+
+def _ri_keys(column: str | None, params: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(child columns, parent columns) for a referential_integrity check."""
+    if params.get("columns") not in (None, "", []):
+        child = _str_list(params.get("columns"), "referential_integrity 'columns'")
+    elif column:
+        child = [column]
+    else:
+        raise ValueError("referential_integrity needs a column or a 'columns' list")
+    if params.get("ref_columns") not in (None, "", []):
+        parent = _str_list(params.get("ref_columns"), "referential_integrity 'ref_columns'")
+    elif isinstance(params.get("ref_column"), str) and params["ref_column"].strip():
+        parent = [params["ref_column"].strip()]
+    else:
+        raise ValueError("referential_integrity needs 'ref_column' (or 'ref_columns' for a composite key)")
+    if len(child) != len(parent):
+        raise ValueError(
+            f"referential_integrity key length mismatch: {len(child)} column(s) vs {len(parent)} ref column(s)"
+        )
+    return child, parent
+
+
+def _run_referential_integrity(ctx: CheckContext) -> CheckResult:
+    settings = get_settings()
+    child_req, parent_req = _ri_keys(ctx.column, ctx.params)
+    ref_table = str(ctx.params.get("ref_table") or "").strip()
+    if not ref_table:
+        raise ValueError("referential_integrity requires 'ref_table'")
+    ref_schema = str(ctx.params.get("ref_schema") or "").strip() or ctx.schema
+    child = _resolve_columns(ctx.connector, ctx.table, ctx.schema, child_req)
+    # The parent is introspected through the dataset's own connector, so it can only be
+    # a table on the same connection, and it must exist there.
+    parent = _resolve_columns(ctx.connector, ref_table, ref_schema, parent_req)
+    qc = [ctx.connector.quote(c) for c in child]
+    qp = [ctx.connector.quote(c) for c in parent]
+    pref = ctx.connector.table_ref(ref_table, ref_schema)
+    match = " AND ".join(f"p.{p} = c.{k}" for p, k in zip(qp, qc, strict=True))
+    # MATCH SIMPLE: a key with any NULL part is not checked (that is not_null's job).
+    where = f"NOT ({_null_key_predicate(qc, 'c')}) AND NOT EXISTS (SELECT 1 FROM {pref} AS p WHERE {match})"
+    orphans = int(ctx.connector.scalar(f"SELECT COUNT(*) FROM {ctx.ref} AS c WHERE {where}") or 0)
+    totals = ctx.connector.run_select(
+        f"SELECT COUNT(*) AS dq_total, "
+        f"COALESCE(SUM(CASE WHEN {_null_key_predicate(qc)} THEN 1 ELSE 0 END), 0) AS dq_null_keys "
+        f"FROM {ctx.ref}"
+    )
+    total, null_keys = (int(totals.rows[0][0] or 0), int(totals.rows[0][1] or 0)) if totals.rows else (0, 0)
+    rows: list[dict[str, Any]] = []
+    if orphans:
+        res = ctx.connector.run_select(
+            f"SELECT c.* FROM {ctx.ref} AS c WHERE {where}", limit=settings.exception_sample_rows
+        )
+        rows = [_truncate_row(dict(zip(res.columns, r, strict=False))) for r in res.rows]
+    target = f"{ref_table}({', '.join(parent)})"
+    return CheckResult(
+        violation_count=orphans,
+        rows_evaluated=total,
+        sample_rows=rows,
+        reasons=[f"({_key_repr(row, child)}) has no match in {target}" for row in rows],
+        metrics={
+            "orphan_rows": orphans,
+            "row_count": total,
+            "null_key_rows": null_keys,
+            "ref_table": f"{ref_schema}.{ref_table}" if ref_schema else ref_table,
+        },
+        detail=f"{orphans} row(s) reference a missing {target}" if orphans else f"All keys found in {target}",
+    )
+
+
+def _number_or_none(value: Any, what: str) -> float | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be a number")
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what} must be a number") from exc
+    if not np.isfinite(out):
+        raise ValueError(f"{what} must be a finite number")
+    return out
+
+
+def _run_aggregate_rule(ctx: CheckContext) -> CheckResult:
+    agg = str(ctx.params.get("agg") or "").strip().lower()
+    if agg not in _AGGREGATES:
+        raise ValueError(f"aggregate_rule 'agg' must be one of {', '.join(_AGGREGATES)}")
+    lo = _number_or_none(ctx.params.get("min"), "aggregate_rule 'min'")
+    hi = _number_or_none(ctx.params.get("max"), "aggregate_rule 'max'")
+    if lo is None and hi is None:
+        raise ValueError("aggregate_rule needs a 'min' and/or 'max' bound")
+    raw_col = str(ctx.params.get("column") or "").strip() or ctx.column
+    col: str | None = None
+    if raw_col:
+        col = _resolve_columns(ctx.connector, ctx.table, ctx.schema, [raw_col])[0]
+    elif agg != "count":
+        raise ValueError(f"aggregate_rule '{agg}' needs a column")
+    qcol = ctx.connector.quote(col) if col else None
+    if agg == "count":
+        expr = f"COUNT({qcol})" if qcol else "COUNT(*)"
+    elif agg == "count_distinct":
+        expr = f"COUNT(DISTINCT {qcol})"
+    else:
+        expr = f"{agg.upper()}({qcol})"
+    res = ctx.connector.run_select(f"SELECT {expr} AS dq_value, COUNT(*) AS dq_total FROM {ctx.ref}")
+    raw_value, total = (res.rows[0][0], int(res.rows[0][1] or 0)) if res.rows else (None, 0)
+    label = f"{agg}({col or '*'})"
+    bounds = " and ".join(
+        b for b in (f">= {lo:g}" if lo is not None else "", f"<= {hi:g}" if hi is not None else "") if b
+    )
+    metrics: dict[str, Any] = {"agg": agg, "column": col, "min": lo, "max": hi, "row_count": total}
+    if raw_value is None:
+        # SUM/AVG/MIN/MAX over no non-NULL values is NULL: the bound cannot be verified,
+        # and passing silently would hide an empty or all-NULL feed.
+        metrics["value"] = None
+        return CheckResult(
+            violation_count=1,
+            rows_evaluated=total,
+            metrics=metrics,
+            detail=f"{label} is NULL (no non-NULL values), so it cannot be verified as {bounds}",
+        )
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} returned a non-numeric value; aggregate_rule bounds are numeric") from exc
+    metrics["value"] = int(raw_value) if isinstance(raw_value, int) else value
+    out = (lo is not None and value < lo) or (hi is not None and value > hi)
+    return CheckResult(
+        violation_count=1 if out else 0,
+        rows_evaluated=total,
+        metrics=metrics,
+        detail=f"{label} = {value:g}, expected {bounds}" if out else f"{label} = {value:g} (within {bounds})",
+    )
+
+
+def _validate_relational(check_type: str, column_name: str | None, normalized: dict[str, Any]) -> None:
+    """Create-time validation for the W6 types. No source access here — the catalog is
+    checked at run time, where a missing table/column becomes a clear error."""
+    if check_type == "composite_unique":
+        cols = _str_list(normalized.get("columns"), "composite_unique 'columns'")
+        if len(cols) < 2:
+            raise ValueError("composite_unique needs at least two columns (use 'unique' for one)")
+        normalized["columns"] = cols
+        normalized["ignore_nulls"] = _bool_param(normalized.get("ignore_nulls"), True)
+    elif check_type == "referential_integrity":
+        child, parent = _ri_keys(column_name, normalized)
+        normalized["ref_table"] = str(normalized.get("ref_table") or "").strip()
+        if not normalized["ref_table"]:
+            raise ValueError("referential_integrity requires 'ref_table'")
+        if normalized.get("columns") not in (None, "", []):
+            normalized["columns"] = child
+        if normalized.get("ref_columns") not in (None, "", []):
+            normalized["ref_columns"] = parent
+    elif check_type == "aggregate_rule":
+        agg = str(normalized.get("agg") or "").strip().lower()
+        if agg not in _AGGREGATES:
+            raise ValueError(f"aggregate_rule 'agg' must be one of {', '.join(_AGGREGATES)}")
+        normalized["agg"] = agg
+        if agg != "count" and not (str(normalized.get("column") or "").strip() or column_name):
+            raise ValueError(f"aggregate_rule '{agg}' needs a column")
+        lo = _number_or_none(normalized.get("min"), "aggregate_rule 'min'")
+        hi = _number_or_none(normalized.get("max"), "aggregate_rule 'max'")
+        if lo is None and hi is None:
+            raise ValueError("aggregate_rule needs a 'min' and/or 'max' bound")
+        if lo is not None and hi is not None and lo > hi:
+            raise ValueError("aggregate_rule 'min' must not exceed 'max'")
+
+
 def _p(name: str, type_: str, required: bool = False, default: Any = None, desc: str = "") -> dict:
     return {"name": name, "type": type_, "required": required, "default": default, "description": desc}
 
@@ -1745,8 +2037,123 @@ CHECK_TYPES: dict[str, CheckType] = {
              _p("ignore_columns", "list", False, None, "Column names to ignore")],
             _run_schema_change,
         ),
+        CheckType(
+            "composite_unique", "Composite unique",
+            "A combination of columns must be unique across rows (multi-column key)", False,
+            [_p("columns", "list", True, None, "Key columns (two or more)"),
+             _p("ignore_nulls", "boolean", False, True,
+                "Skip rows with a NULL in any key column, like a database UNIQUE constraint. "
+                "Off: NULLs compare equal, so repeated (1, NULL) keys are duplicates")],
+            _run_composite_unique,
+        ),
+        CheckType(
+            "referential_integrity", "Referential integrity",
+            "Every key must exist in a parent table on the same connection (foreign key)", False,
+            [_p("columns", "list", False, None,
+                "Child key column(s); defaults to the check's column"),
+             _p("ref_table", "string", True, None, "Parent table on the same connection"),
+             _p("ref_schema", "string", False, None, "Parent table schema (default: this dataset's schema)"),
+             _p("ref_column", "string", False, None, "Parent key column (single-column key)"),
+             _p("ref_columns", "list", False, None,
+                "Parent key columns, in the same order as 'columns' (composite key). "
+                "Rows with a NULL in any key column are not checked")],
+            _run_referential_integrity,
+        ),
+        CheckType(
+            "aggregate_rule", "Aggregate rule",
+            "A table-level aggregate (sum, avg, min, max, count, count distinct) must fall inside bounds",
+            False,
+            [{**_p("agg", "string", True, None, "sum | avg | min | max | count | count_distinct"),
+              "options": list(_AGGREGATES)},
+             _p("column", "string", False, None, "Column to aggregate (optional for count: counts rows)"),
+             _p("min", "number", False, None, "Lower bound (inclusive)"),
+             _p("max", "number", False, None,
+                "Upper bound (inclusive). A NULL aggregate (no non-NULL values) fails")],
+            _run_aggregate_rule,
+        ),
     ]
 }
+
+
+# ---------------------------------------------------------------- reconciliation (#230)
+# Cross-connection checks live in core/recon.py (imported lazily: recon imports this
+# module's CheckContext/CheckResult). Registered as a separate block so concurrent
+# registry additions merge trivially.
+def _run_recon_row_count(ctx: CheckContext) -> CheckResult:
+    from app.core.recon import run_recon_row_count
+
+    return run_recon_row_count(ctx)
+
+
+def _run_recon_aggregate(ctx: CheckContext) -> CheckResult:
+    from app.core.recon import run_recon_aggregate
+
+    return run_recon_aggregate(ctx)
+
+
+_RECON_COUNTERPART_PARAMS = [
+    _p("counterpart_connection_id", "number", True, None,
+       "Id of the connection to reconcile against (raw id until the counterpart picker ships, #232). "
+       "You must be granted on it"),
+    _p("counterpart_table", "string", False, None, "Counterpart table (set this OR counterpart_sql)"),
+    _p("counterpart_schema", "string", False, None, "Counterpart schema (optional, with counterpart_table)"),
+    _p("counterpart_sql", "sql", False, None, "Counterpart SELECT (set this OR counterpart_table); read-only"),
+]
+
+CHECK_TYPES.update({
+    c.key: c
+    for c in [
+        CheckType(
+            "recon_row_count", "Reconciliation: row count",
+            "Row count must agree with a counterpart table on another connection (migration cutover, "
+            "replication, custodian vs book). Counts only: no rows leave either source. The counterpart "
+            "connection is entered as a raw id for now.", False,
+            [*_RECON_COUNTERPART_PARAMS,
+             _p("threshold_mode", "string", False, "count",
+                "count = |a-b| rows | ratio = |a-b| / max(|a|,1) as a fraction (0.05 = 5%)"),
+             _p("warn_at", "number", False, None,
+                "Gap at/above this is a near miss (metrics band=warn; the run still passes)"),
+             _p("fail_at", "number", True, 0, "Gap at/above this fails the run (0 = any difference fails)")],
+            _run_recon_row_count,
+        ),
+        CheckType(
+            "recon_aggregate", "Reconciliation: aggregates",
+            "Column aggregates (sum/min/max/avg/count_distinct) must agree with a counterpart on another "
+            "connection within tolerance. Only aggregate values cross connections. The counterpart "
+            "connection is entered as a raw id for now.", False,
+            [*_RECON_COUNTERPART_PARAMS,
+             _p("aggregates", "json", True, [],
+                'JSON list: [{"column": "qty", "agg": "sum", "counterpart_column": "quantity", '
+                '"tolerance_abs": 0, "tolerance_pct": 0.01}]. agg is sum|min|max|avg|count_distinct; '
+                "at least one tolerance each (tolerance_pct is in percent); a measure fails when it "
+                "exceeds any tolerance set")],
+            _run_recon_aggregate,
+        ),
+    ]
+})
+
+# Shared pass/warn/fail threshold params (#199), declared on every check type so
+# they reach CheckTypeInfo / the UI and survive validate_check. Evaluated by
+# app.core.thresholds.compute_status.
+THRESHOLD_PARAM_SPECS: list[dict[str, Any]] = [
+    _p("tolerance", "number", False, None,
+       "Count mode: allow up to N violations before the check fails (same knob as fail_at)"),
+    {**_p("threshold_mode", "string", False, "count",
+          "count compares the violation count; ratio compares violations / rows evaluated"),
+     "options": ["count", "ratio"]},
+    _p("warn_at", "number", False, None,
+       "Violations above this warn instead of passing (must be <= fail_at; a 0-1 fraction in ratio mode)"),
+    _p("fail_at", "number", False, None,
+       "Violations above this fail (a 0-1 fraction in ratio mode; count mode defaults to tolerance)"),
+]
+_THRESHOLD_NAMES = {p["name"] for p in THRESHOLD_PARAM_SPECS}
+for _ct in CHECK_TYPES.values():
+    # Types that declare their own warn_at/fail_at (cross-connection recon, #230:
+    # thresholds on the *gap*, not on violations) judge themselves; the generic
+    # violation-count band must not shadow or re-interpret those params.
+    if _ct.key in SELF_JUDGED_TYPES:
+        continue
+    _ct.params = [*_ct.params, *THRESHOLD_PARAM_SPECS]
 
 
 def validate_check(check_type: str, column_name: str | None, params: dict[str, Any]) -> dict[str, Any]:
@@ -1757,7 +2164,9 @@ def validate_check(check_type: str, column_name: str | None, params: dict[str, A
     if ct.needs_column and not column_name:
         raise ValueError(f"Check type '{check_type}' requires a column")
     known = {p["name"] for p in ct.params}
-    normalized = {k: v for k, v in (params or {}).items() if k in known or k == "tolerance"}
+    normalized = {k: v for k, v in (params or {}).items() if k in known}
+    if check_type not in SELF_JUDGED_TYPES:
+        normalized = validate_threshold_params(normalized)
     for p in ct.params:
         if p["required"] and normalized.get(p["name"]) in (None, "", []):
             raise ValueError(f"Check type '{check_type}' requires param '{p['name']}'")
@@ -1820,6 +2229,12 @@ def validate_check(check_type: str, column_name: str | None, params: dict[str, A
         if mode not in ("previous", "pinned"):
             raise ValueError("schema_change 'baseline' must be 'previous' or 'pinned'")
         normalized["baseline"] = mode
+    if check_type in ("composite_unique", "referential_integrity", "aggregate_rule"):
+        _validate_relational(check_type, column_name, normalized)
+    if check_type in ("recon_row_count", "recon_aggregate"):
+        from app.core.recon import validate_recon_params
+
+        normalized = validate_recon_params(check_type, normalized)
     return normalized
 
 

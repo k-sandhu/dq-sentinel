@@ -461,6 +461,57 @@ class ScorecardSummaryOut(BaseModel):
 
 
 # ---- knowledge ----
+class MaintenanceWindow(BaseModel):
+    """Recurring load window (#61); see core/windows.py for semantics."""
+
+    days: list[int] = Field(min_length=1, max_length=7)
+    start: str
+    end: str
+    tz: str = "UTC"
+
+    @field_validator("days")
+    @classmethod
+    def _days(cls, v: list[int]) -> list[int]:
+        if any(d < 0 or d > 6 for d in v):
+            raise ValueError("days must be weekday numbers 0 (Monday) to 6 (Sunday)")
+        return sorted(set(v))
+
+    @field_validator("start", "end")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        from app.core.windows import parse_hhmm
+
+        try:
+            parse_hhmm(v)
+        except ValueError as exc:
+            raise ValueError(f"time must be HH:MM (00:00-23:59), got {v!r}") from exc
+        return v
+
+    @field_validator("tz")
+    @classmethod
+    def _tz(cls, v: str) -> str:
+        from app.core.windows import valid_tz
+
+        if not valid_tz(v):
+            raise ValueError(f"unknown IANA timezone {v!r}")
+        return v
+
+
+class PiiSuggestion(BaseModel):
+    """A profile-time PII classification suggestion (#245). Evidence is counts and
+    categories only — never a sampled value. Only ``pii_columns`` is enforced."""
+
+    column: str
+    category: str = "other"
+    score: float = Field(ge=0, le=1)
+    reasons: list[str] = []
+    status: Literal["suggested", "accepted", "dismissed"] = "suggested"
+
+
+class PiiDecisionIn(BaseModel):
+    column: str = Field(min_length=1, max_length=255)
+
+
 class KnowledgeIn(BaseModel):
     business_context: str = ""
     known_issues: str = ""
@@ -473,13 +524,46 @@ class KnowledgeIn(BaseModel):
     slo_window_days: int | None = Field(default=None, gt=0)
     slo_enabled: bool = True
     pii_columns: list[str] = []
+    # Tables this one is loaded from (#32) — "table" or "schema.table". Covers physical
+    # tables whose lineage can't be derived from a view definition; the RCA agent is
+    # told to investigate them. Future target for OpenLineage ingestion.
+    upstream_tables: list[str] = Field(default_factory=list, max_length=50)
     notes: str = ""
+    maintenance_windows: list[MaintenanceWindow] = Field(default_factory=list, max_length=50)
+    # None = "leave the stored suggestions alone". A stale form must never wipe the
+    # suggestions a fresh profile just computed (put_knowledge pops None).
+    pii_suggestions: list[PiiSuggestion] | None = None
+
+    @field_validator("upstream_tables", mode="before")
+    @classmethod
+    def _clean_upstream_tables(cls, v: Any) -> Any:
+        if v is None:
+            return []
+        if not isinstance(v, list):
+            return v
+        out: list[str] = []
+        for item in v:
+            name = str(item).strip() if item is not None else ""
+            if name and name.lower() not in {o.lower() for o in out}:
+                out.append(name[:255])
+        return out
 
 
 class KnowledgeOut(KnowledgeIn):
     model_config = ConfigDict(from_attributes=True)
     dataset_id: int
     updated_at: datetime | None = None
+    pii_suggestions: list[PiiSuggestion] = []
+
+    @field_validator("pii_suggestions", mode="before")
+    @classmethod
+    def _none_is_empty(cls, v: Any) -> Any:
+        return v or []
+
+    @field_validator("maintenance_windows", mode="before")
+    @classmethod
+    def _null_windows(cls, v):
+        return v or []  # rows predating 0018 hold NULL
 
 
 # ---- checks ----
@@ -525,6 +609,9 @@ class CheckOut(ORMModel):
     last_run_at: datetime | None
     last_status: str | None
     created_at: datetime
+    # Noise controls (#61): outcome flipped >= 3 times in the last 10 runs
+    # (core/flakiness.py). Only computed by the checks list/get endpoints.
+    flaky: bool = False
 
 
 class CheckVersionOut(ORMModel):
@@ -836,6 +923,11 @@ class ExceptionOut(ORMModel):
     # --- triage workflow (#56) ---
     assigned_to_id: int | None = None
     assigned_to: str | None = None  # resolved display name ("(inactive)" suffix when deactivated)
+    # Set only on POST /exceptions/triage responses (#212): the row's status immediately
+    # BEFORE that request, read under the row lock. Lets the UI offer an Undo that
+    # re-applies the true prior state (not a possibly stale client-side copy).
+    previous_status: ExceptionStatus | None = None
+    snoozed_until: datetime | None = None  # muted until then, then lapses to open (#61)
 
 
 class TriageIn(BaseModel):
@@ -848,6 +940,9 @@ class TriageIn(BaseModel):
     # Optimistic concurrency (#156): id -> version the client last read. When
     # present, triage 409s if any listed row changed underneath the client.
     expected_versions: dict[int, int] | None = None
+    # Noise controls (#61): with status="muted", mute only for this many hours
+    # (cap 30 days) — the record lapses back to open afterwards.
+    snooze_hours: int | None = Field(default=None, ge=1, le=720)
 
 
 class ExceptionEventOut(ORMModel):
@@ -954,7 +1049,28 @@ class RcaEvidence(BaseModel):
 
 class RcaAction(BaseModel):
     action: str
-    kind: Literal["fix_data", "fix_pipeline", "adjust_check", "investigate"]
+    kind: Literal["fix_data", "fix_pipeline", "adjust_check", "investigate", "upstream"]
+
+
+class RcaUpstreamFailure(BaseModel):
+    check: str
+    check_type: str = ""
+    status: str = ""
+    run_id: int | None = None
+    at: datetime | None = None
+
+
+class RcaUpstream(BaseModel):
+    """An upstream table of the investigated dataset with its check health at
+    investigation time (#32). Assembled from lineage, not written by the model."""
+
+    table: str
+    source: str = ""  # "view definition" | "declared by owner"
+    dataset_id: int | None = None
+    health: str = "unknown"
+    failing_checks: int = 0
+    open_exceptions: int = 0
+    recent_failures: list[RcaUpstreamFailure] = Field(default_factory=list)
 
 
 class RcaReport(BaseModel):
@@ -967,6 +1083,7 @@ class RcaReport(BaseModel):
     likely_cause: str = ""
     recommended_actions: list[RcaAction] = Field(default_factory=list)
     confidence: Literal["low", "medium", "high"] | None = None
+    upstream: list[RcaUpstream] = Field(default_factory=list)
 
 
 # Keys that identify a stored payload as one of *our* structured reports. Every field
@@ -1691,3 +1808,175 @@ class CatalogEntryOut(BaseModel):
     owner: str = ""
     importance: str = "medium"
     tables: list[CatalogTablePreview] = []
+
+
+# --- operations analytics (#248) ---
+class OpsTimingOut(BaseModel):
+    """MTTA / MTTR. ``count`` = incidents opened in the window; ``measured`` = the
+    ones contributing (acknowledged for MTTA, resolved for MTTR). Mean/median are
+    ``None`` when ``measured == 0`` — never a fake 0s."""
+
+    count: int
+    measured: int
+    mean_seconds: float | None = None
+    median_seconds: float | None = None
+    definition: str
+
+
+class OpsActionRateOut(BaseModel):
+    total: int
+    actioned: int
+    rate: float | None = None  # 0..1; None when no incidents opened in the window
+    definition: str
+
+
+class OpsDowntimeDatasetOut(BaseModel):
+    dataset_id: int
+    name: str
+    minutes: float
+
+
+class OpsDowntimeOut(BaseModel):
+    total_minutes: float
+    top: list[OpsDowntimeDatasetOut] = []
+    definition: str
+
+
+class OpsFunnelOut(BaseModel):
+    created: int
+    triaged: int
+    suppressed: int
+    resolved: int
+    still_open: int
+    triaged_pct: float | None = None
+    suppressed_pct: float | None = None
+    resolved_pct: float | None = None
+    still_open_pct: float | None = None
+    definition: str
+
+
+class OpsHygieneItemOut(BaseModel):
+    check_id: int
+    check_name: str
+    dataset_id: int
+    dataset_name: str
+    value: float
+
+
+class OpsHygieneOut(BaseModel):
+    never_failed: list[OpsHygieneItemOut] = []
+    untriaged: list[OpsHygieneItemOut] = []
+    noisy: list[OpsHygieneItemOut] = []
+    definitions: dict[str, str] = {}
+
+
+class OpsDailyPointOut(BaseModel):
+    day: date
+    incidents_opened: int
+    incidents_resolved: int
+    exceptions_created: int
+    downtime_minutes: float
+
+
+class OpsSummaryOut(BaseModel):
+    days: int
+    window_start: datetime  # naive UTC
+    window_end: datetime  # naive UTC
+    window_label: str  # e.g. "last 30d (UTC)"
+    domain: str | None = None
+    team: str | None = None
+    mtta: OpsTimingOut
+    mttr: OpsTimingOut
+    action_rate: OpsActionRateOut
+    downtime: OpsDowntimeOut
+    funnel: OpsFunnelOut
+    hygiene: OpsHygieneOut
+    daily: list[OpsDailyPointOut] = []
+
+
+# --- checks-as-code bundles (#238) ---------------------------------------------
+# The canonical, portable, secret-free bundle format (docs/checks-as-code-format.md).
+# extra="forbid" everywhere: an unknown key is a typo or a newer format, never
+# something to silently ignore in a file that decides what the scheduler runs.
+class BundleCheckIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=500)
+    type: str = Field(min_length=1, max_length=50)
+    column: str | None = Field(default=None, max_length=255)
+    params: dict[str, Any] = {}
+    severity: Severity = "error"
+    schedule_kind: Literal["interval", "cron"] | None = "interval"
+    schedule_expr: str | None = Field(default="1440", max_length=100)
+    status: Literal["proposed", "active", "disabled"] = "active"
+    # Absent/null = unmanaged (left as-is on update, "" on create).
+    rationale: str | None = None
+
+
+class BundleDatasetIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    connection: str = Field(min_length=1, max_length=255)
+    # ``schema`` shadows a BaseModel attribute, so the field is aliased.
+    schema_name: str | None = Field(default=None, alias="schema", max_length=255)
+    table: str = Field(min_length=1, max_length=255)
+    checks: list[BundleCheckIn] = []
+
+
+class BundleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1]
+    datasets: list[BundleDatasetIn] = []
+
+
+class ChecksAsCodePlanIn(BaseModel):
+    # YAML text or an already-parsed object; parse_bundle validates either.
+    bundle: str | dict[str, Any]
+    prune: bool = False
+
+
+class ChecksAsCodeApplyIn(ChecksAsCodePlanIn):
+    plan_hash: str = Field(min_length=64, max_length=64)
+
+
+class PlanError(BaseModel):
+    path: str
+    message: str
+
+
+class PlanFieldChange(BaseModel):
+    before: Any = None
+    after: Any = None
+
+
+class PlanAction(BaseModel):
+    dataset: str  # "<connection>/<schema>.<table>" (schema omitted when null)
+    name: str
+    check_id: int | None = None  # live check (updates/deletes); None for creates
+    check_type: str
+    column: str | None = None
+    rename: bool = False
+    previous_name: str | None = None  # set when rename=True
+    changes: dict[str, PlanFieldChange] = {}
+
+
+class PlanSummary(BaseModel):
+    creates: int = 0
+    updates: int = 0
+    deletes: int = 0
+
+
+class PlanOut(BaseModel):
+    plan_hash: str
+    prune: bool = False
+    creates: list[PlanAction] = []
+    updates: list[PlanAction] = []
+    deletes: list[PlanAction] = []
+    errors: list[PlanError] = []
+    summary: PlanSummary
+
+
+class ApplyResultOut(BaseModel):
+    applied: PlanSummary
+    plan_hash: str

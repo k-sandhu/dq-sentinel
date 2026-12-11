@@ -119,6 +119,82 @@ def _exact_temporal_max(prof: dict[str, Any], sample_max: Any) -> Any:
     return sample_max if pd.isna(ts) else jsonable(ts)
 
 
+_ROW_COUNT_KEY = object()  # sentinel key: cannot collide with a column name
+
+# Columns per batched statement. Each column contributes 4 select-list items, so
+# 100 columns -> 401 items: under Postgres' 1664 target-list cap, SQLite's 2000
+# result-column cap and MSSQL's 4096. One giant statement for a 500+ column table
+# was rejected outright, silently dropping the whole profile to 1 + 4N statements.
+_BATCH_COLUMNS = 100
+
+
+def _run_aggregate_chunk(
+    connector: Connector, ref: str, names: list[str], with_minmax: bool
+) -> tuple[int, dict[str, tuple[int, int, Any, Any, bool]]] | None:
+    parts = ["COUNT(*)"]
+    for name in names:
+        q = connector.quote(name)
+        parts += [f"COUNT({q})", f"COUNT(DISTINCT {q})"]
+        if with_minmax:
+            parts += [f"MIN({q})", f"MAX({q})"]
+    try:
+        res = connector.run_select(f"SELECT {', '.join(parts)} FROM {ref}")
+    except Exception:  # noqa: BLE001 - caller degrades to a narrower statement
+        return None
+    if not res.rows:
+        return None
+    row = res.rows[0]
+    width = 4 if with_minmax else 2
+    out: dict[str, tuple[int, int, Any, Any, bool]] = {}
+    for i, name in enumerate(names):
+        base = 1 + width * i
+        lo, hi = (row[base + 2], row[base + 3]) if with_minmax else (None, None)
+        out[name] = (int(row[base] or 0), int(row[base + 1] or 0), lo, hi, with_minmax)
+    return int(row[0] or 0), out
+
+
+def _batched_column_aggregates(
+    connector: Connector, ref: str, columns_meta: list[dict[str, Any]]
+) -> dict[Any, Any] | None:
+    """Exact per-column population aggregates from a few guarded SELECTs.
+
+    Returns ``{column_name: (non_null, distinct, min, max, has_minmax),
+    _ROW_COUNT_KEY: rows}`` for the columns that could be batched, or ``None`` when
+    nothing could. Columns are batched ``_BATCH_COLUMNS`` at a time; a chunk the
+    source rejects is retried without MIN/MAX (Postgres has no MIN(boolean), MSSQL
+    none for bit, BigQuery none for ARRAY/STRUCT/JSON) so only the MIN/MAX go
+    per-column, where a failure is isolated to its own column exactly as before.
+    A chunk rejected even then is left out and its columns take the original
+    per-column statements. Values are identical to the per-column statements: the
+    same aggregate over the same column, just evaluated in fewer passes.
+    """
+    names = [c["name"] for c in columns_meta]
+    if len(set(names)) != len(names):
+        return None  # ambiguous result mapping; keep the per-column path
+    out: dict[Any, Any] = {}
+    for start in range(0, max(len(names), 1), _BATCH_COLUMNS):
+        chunk = names[start:start + _BATCH_COLUMNS]
+        got = _run_aggregate_chunk(connector, ref, chunk, with_minmax=True)
+        if got is None and chunk:
+            got = _run_aggregate_chunk(connector, ref, chunk, with_minmax=False)
+        if got is None:
+            continue
+        rows, per_column = got
+        out.setdefault(_ROW_COUNT_KEY, rows)
+        out.update(per_column)
+    return out or None
+
+
+def _per_column_minmax(connector: Connector, ref: str, q: str) -> tuple[Any, Any]:
+    """MIN and MAX of one column; (None, None) if the source cannot order its type."""
+    try:
+        res = connector.run_select(f"SELECT MIN({q}), MAX({q}) FROM {ref}")
+        lo, hi = (res.rows[0][0], res.rows[0][1]) if res.rows else (None, None)
+        return jsonable(lo), jsonable(hi)
+    except Exception:  # noqa: BLE001 - MIN/MAX failure is tolerated per column
+        return None, None
+
+
 def profile_dataset(
     connector: Connector,
     table: str,
@@ -127,8 +203,16 @@ def profile_dataset(
     top_k: int = 10,
 ) -> dict[str, Any]:
     ref = connector.table_ref(table, schema)
-    row_count = connector.row_count(table, schema)
     columns_meta = connector.get_columns(table, schema)
+    # Row count + every column's exact COUNT / COUNT(DISTINCT) / MIN / MAX in ONE
+    # table scan instead of 1 + 4 per column (a 20-column table was 81 round trips
+    # and 81 scans). Falls back to the per-column statements if the source rejects
+    # the combined query (e.g. MIN/MAX on a type it cannot order).
+    batched = _batched_column_aggregates(connector, ref, columns_meta) or {}
+    if _ROW_COUNT_KEY in batched:
+        row_count = batched.pop(_ROW_COUNT_KEY)
+    else:
+        row_count = connector.row_count(table, schema)
 
     # A representative sample, not the first `sample_rows` rows: the physical head of a
     # large table is one clustered slice (usually the oldest), and mean/stddev/
@@ -148,8 +232,13 @@ def profile_dataset(
         series = df[name] if name in df.columns else pd.Series(dtype=object)
         kind = classify_dtype(dtype, series)
 
-        non_null = int(connector.scalar(f"SELECT COUNT({q}) FROM {ref}") or 0)
-        distinct = int(connector.scalar(f"SELECT COUNT(DISTINCT {q}) FROM {ref}") or 0)
+        entry = batched.get(name)
+        if entry is not None:
+            non_null, distinct, bmin, bmax, has_minmax = entry
+        else:
+            has_minmax = False
+            non_null = int(connector.scalar(f"SELECT COUNT({q}) FROM {ref}") or 0)
+            distinct = int(connector.scalar(f"SELECT COUNT(DISTINCT {q}) FROM {ref}") or 0)
         null_count = row_count - non_null
 
         prof: dict[str, Any] = {
@@ -167,11 +256,10 @@ def profile_dataset(
         }
 
         if non_null:
-            try:
-                prof["min"] = jsonable(connector.scalar(f"SELECT MIN({q}) FROM {ref}"))
-                prof["max"] = jsonable(connector.scalar(f"SELECT MAX({q}) FROM {ref}"))
-            except Exception:
-                prof["min"] = prof["max"] = None
+            if has_minmax:
+                prof["min"], prof["max"] = jsonable(bmin), jsonable(bmax)
+            else:
+                prof["min"], prof["max"] = _per_column_minmax(connector, ref, q)
 
         s = series.dropna()
         if kind == "numeric" and len(s):

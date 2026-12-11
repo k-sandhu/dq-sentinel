@@ -22,8 +22,9 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import Check, CheckRun, Dataset, Incident, NotificationRule
-from app.observability import NOTIFICATIONS_SENT
+from app.core.windows import in_window
+from app.models import Check, CheckRun, Dataset, Incident, NotificationRule, TableKnowledge, utcnow
+from app.observability import NOTIFICATIONS_SENT, NOTIFICATIONS_SUPPRESSED
 
 log = logging.getLogger(__name__)
 
@@ -492,6 +493,30 @@ def _deliver(
         return None
 
 
+def maintenance_hold(db: Session, check: Check, run: CheckRun, now=None) -> bool:
+    """True when ``check``'s dataset is inside a declared maintenance window (#61).
+
+    The run and its incident still persist — only the outbound send is held. The
+    run is stamped (``metrics.maintenance_window``) and the hold is counted and
+    logged so "why didn't this page on the 14th?" always has an answer. Caller
+    commits (the incident service commits right after dispatch).
+    """
+    windows = (
+        db.query(TableKnowledge.maintenance_windows)
+        .filter(TableKnowledge.dataset_id == check.dataset_id)
+        .scalar()
+    )
+    if not in_window(windows, now or utcnow()):
+        return False
+    run.metrics = {**(run.metrics or {}), "maintenance_window": True}  # reassign: JSON change tracking
+    NOTIFICATIONS_SUPPRESSED.labels("maintenance_window").inc()
+    log.info(
+        "notification held: dataset in maintenance window",
+        extra={"event": "notify_suppressed", "check_id": check.id, "run_id": run.id},
+    )
+    return True
+
+
 def _dispatch(db: Session, check: Check, run: CheckRun, *, subject: str, body_prefix: str) -> None:
     """Shared legacy rule-match + per-channel deliver for SLA and compatibility paths."""
     link = f"{get_settings().base_url.rstrip('/')}/datasets/{check.dataset_id}/exceptions"
@@ -505,6 +530,8 @@ def _dispatch(db: Session, check: Check, run: CheckRun, *, subject: str, body_pr
     if sample:
         body_lines.append(f"Detail: {sample}")
     body = "\n".join(body_lines)
+    if maintenance_hold(db, check, run):
+        return
 
     for rule in incident_rules(db, check, run):
         channel = _channel_for(rule)
@@ -539,6 +566,8 @@ def dispatch_incident(db: Session, incident: Incident, check: Check, run: CheckR
     incident but not committed here so the caller controls the transaction.
     Returns the count of channel deliveries attempted, including failed sends.
     """
+    if maintenance_hold(db, check, run):
+        return 0  # nothing attempted: last_notified_at stays unset, so it fires after the window
     event = _incident_event(db, incident, check, run, action)
     subject = _subject_for(event)
     body = _incident_text(event)

@@ -12,7 +12,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
 
-import CheckParamsForm, { paramSpecsFor, validateParams } from "./CheckParamsForm";
+import CheckParamsForm, { paramSpecsFor, validateParams, validateThresholds } from "./CheckParamsForm";
 import type { ParamSpec, ParamValues } from "./CheckParamsForm";
 
 const spec = (name: string, type: string, over: Partial<ParamSpec> = {}): ParamSpec => ({
@@ -98,18 +98,19 @@ describe("fields rendered per check type", () => {
     expect([...select.options].map((o) => o.value)).toEqual(["", "static", "adaptive"]);
   });
 
-  it("always offers the universal tolerance field, and never twice", () => {
+  it("always offers the universal threshold fields, and never twice", () => {
     render(<Harness specs={ACCEPTED_VALUES} />);
     expect(screen.getByLabelText(/^tolerance/)).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "threshold_mode" })).toBeInTheDocument();
+    expect(screen.getByRole("spinbutton", { name: "warn_at" })).toBeInTheDocument();
+    expect(screen.getByRole("spinbutton", { name: "fail_at" })).toBeInTheDocument();
 
-    expect(paramSpecsFor(ACCEPTED_VALUES).map((p) => p.name)).toEqual([
-      "values",
-      "case_sensitive",
-      "tolerance",
-    ]);
-    const already = [spec("tolerance", "number")];
-    expect(paramSpecsFor(already).map((p) => p.name)).toEqual(["tolerance"]);
-    expect(paramSpecsFor(undefined).map((p) => p.name)).toEqual(["tolerance"]);
+    const thresholds = ["tolerance", "threshold_mode", "warn_at", "fail_at"];
+    expect(paramSpecsFor(ACCEPTED_VALUES).map((p) => p.name)).toEqual(["values", "case_sensitive", ...thresholds]);
+    // The backend declares them on every type (#199): nothing is appended twice.
+    const already = thresholds.map((n) => spec(n, "number"));
+    expect(paramSpecsFor(already).map((p) => p.name)).toEqual(thresholds);
+    expect(paramSpecsFor(undefined).map((p) => p.name)).toEqual(thresholds);
   });
 
   it("marks required params and defaults a boolean to its schema default", () => {
@@ -221,6 +222,47 @@ describe("validateParams", () => {
 
   it("does not invent errors for unset optional params", () => {
     expect(validateParams(RANGE, {})).toEqual({});
+  });
+});
+
+describe("threshold validation (#199)", () => {
+  it("accepts a count band and a ratio band", () => {
+    expect(validateThresholds({ warn_at: 5, fail_at: 10 })).toEqual({});
+    expect(validateThresholds({ warn_at: 10, fail_at: 10 })).toEqual({}); // inclusive: no warn zone
+    expect(validateThresholds({ tolerance: 3, warn_at: 1 })).toEqual({}); // tolerance is the count fail_at
+    expect(validateThresholds({ threshold_mode: "ratio", warn_at: 0.01, fail_at: "0.05" })).toEqual({});
+    expect(validateThresholds({})).toEqual({});
+  });
+
+  it("rejects warn_at above fail_at, or warn_at with no fail threshold", () => {
+    expect(validateThresholds({ warn_at: 11, fail_at: 10 })).toEqual({ warn_at: "Must be less than or equal to fail_at" });
+    expect(validateThresholds({ warn_at: 2 }).warn_at).toMatch(/set fail_at/i);
+    // In ratio mode a count tolerance is not a fail threshold.
+    expect(validateThresholds({ threshold_mode: "ratio", tolerance: 5, warn_at: 0.1 }).warn_at).toMatch(/set fail_at/i);
+  });
+
+  it("rejects a ratio outside 0-1, negatives, non-numbers, and an unknown mode", () => {
+    expect(validateThresholds({ threshold_mode: "ratio", fail_at: 5 })).toEqual({
+      fail_at: "Ratio mode: a fraction between 0 and 1",
+    });
+    expect(validateThresholds({ fail_at: -1 })).toEqual({ fail_at: "Must be 0 or more" });
+    expect(validateThresholds({ warn_at: "2024-01-01", fail_at: 3 })).toEqual({ warn_at: "Must be a number" });
+    expect(validateThresholds({ threshold_mode: "percent" })).toEqual({ threshold_mode: "Must be count or ratio" });
+  });
+
+  it("rejects conflicting tolerance and fail_at in count mode", () => {
+    expect(validateThresholds({ tolerance: 3, fail_at: 4 }).fail_at).toMatch(/either tolerance or fail_at/);
+    expect(validateThresholds({ tolerance: 3, fail_at: 3 })).toEqual({});
+  });
+
+  it("is folded into validateParams and shown inline on the field", () => {
+    expect(validateParams(RANGE, { warn_at: 9, fail_at: 3 })).toEqual({ warn_at: "Must be less than or equal to fail_at" });
+    render(<Harness specs={RANGE} initial={{ fail_at: 3 }} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(screen.getByRole("spinbutton", { name: "warn_at" }), { target: { value: "9" } });
+    expect(screen.getByRole("alert")).toHaveTextContent("Must be less than or equal to fail_at");
+    fireEvent.change(screen.getByRole("spinbutton", { name: "warn_at" }), { target: { value: "2" } });
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 
@@ -402,5 +444,32 @@ describe("Advanced (raw JSON)", () => {
     expect(screen.getByLabelText(/^values/)).toHaveValue("");
     // and the now-missing required param is reported inline, not swallowed
     expect(screen.getAllByRole("alert").some((n) => n.textContent === "Required")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// structured (json) params — recon_aggregate's `aggregates` (#230)
+// ---------------------------------------------------------------------------
+
+describe("json params", () => {
+  const RECON_AGG: ParamSpec[] = [spec("aggregates", "json", { required: true, default: [] })];
+
+  it("emits parsed JSON when valid and flags invalid text without reformatting it", () => {
+    render(<Harness specs={RECON_AGG} />);
+    const box = screen.getByLabelText(/^aggregates/) as HTMLTextAreaElement;
+    expect(box.tagName).toBe("TEXTAREA");
+    fireEvent.change(box, { target: { value: '[{"column": "qty"' } });
+    expect(box.value).toBe('[{"column": "qty"'); // the analyst's text is kept as typed
+    expect(screen.getAllByRole("alert").some((n) => n.textContent === "Must be valid JSON")).toBe(true);
+    fireEvent.change(box, { target: { value: '[{"column": "qty", "agg": "sum", "tolerance_abs": 0}]' } });
+    expect(screen.queryAllByRole("alert").some((n) => n.textContent === "Must be valid JSON")).toBe(false);
+    expect(JSON.parse(preview()).aggregates).toEqual([{ column: "qty", agg: "sum", tolerance_abs: 0 }]);
+  });
+
+  it("renders an existing structured value as JSON, not [object Object]", () => {
+    render(<Harness specs={RECON_AGG} initial={{ aggregates: [{ column: "qty", agg: "sum", tolerance_pct: 1 }] }} />);
+    const box = screen.getByLabelText(/^aggregates/) as HTMLTextAreaElement;
+    expect(box.value).not.toContain("[object Object]");
+    expect(JSON.parse(box.value)).toEqual([{ column: "qty", agg: "sum", tolerance_pct: 1 }]);
   });
 });
