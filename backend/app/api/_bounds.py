@@ -16,7 +16,6 @@ import types
 import typing
 
 from fastapi import HTTPException
-from fastapi.dependencies.utils import get_flat_dependant
 from fastapi.requests import HTTPConnection
 
 INT64_MAX = 2**63 - 1
@@ -40,6 +39,30 @@ def _out_of_range(raw: str) -> bool:
     return not INT64_MIN <= value <= INT64_MAX
 
 
+def _declared_params(dependant: object) -> tuple[list, list]:
+    """(path_params, query_params) of a route's Dependant tree, sub-dependencies
+    included. A plain walk over the Dependant's public fields — NOT FastAPI's
+    private ``get_flat_dependant``, which newer releases (the pinned 0.141) dropped."""
+    path: list = []
+    query: list = []
+    seen: set[int] = set()
+    stack = [dependant]
+    while stack:
+        dep = stack.pop()
+        if dep is None or id(dep) in seen:
+            continue
+        seen.add(id(dep))
+        path.extend(getattr(dep, "path_params", None) or [])
+        query.extend(getattr(dep, "query_params", None) or [])
+        stack.extend(getattr(dep, "dependencies", None) or [])
+    return path, query
+
+
+def _annotation(field: object) -> object:
+    info = getattr(field, "field_info", None)
+    return getattr(info, "annotation", None) if info is not None else getattr(field, "annotation", None)
+
+
 def reject_out_of_range_ints(request: HTTPConnection) -> None:
     # HTTPConnection (not Request) so the dependency also resolves on the router's
     # WebSocket routes; those authenticate in-band and are left to their handler.
@@ -49,13 +72,13 @@ def reject_out_of_range_ints(request: HTTPConnection) -> None:
     dependant = getattr(route, "dependant", None)
     if dependant is None:
         return
-    flat = get_flat_dependant(dependant, skip_repeats=True)
-    for field in flat.path_params:
+    path_params, query_params = _declared_params(dependant)
+    for field in path_params:
         raw = request.path_params.get(field.alias)
-        if isinstance(raw, str) and _is_int_annotation(field.field_info.annotation) and _out_of_range(raw):
+        if isinstance(raw, str) and _is_int_annotation(_annotation(field)) and _out_of_range(raw):
             raise HTTPException(422, f"{field.alias} is out of range")
-    for field in flat.query_params:
-        if not _is_int_annotation(field.field_info.annotation):
+    for field in query_params:
+        if not _is_int_annotation(_annotation(field)):
             continue
         for raw in request.query_params.getlist(field.alias):
             if _out_of_range(raw):
